@@ -3,13 +3,16 @@
 // Every message gets an id. The receiver answers by calling coms_reply with
 // that id, so a reply can only ever go to the message it answers. Replies the
 // sender is not blocking on are delivered back into its conversation.
+//
+// Channels are named groups inside a project. A post to a channel is a
+// broadcast: every other live member gets it, and nobody owes an answer.
 
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createRegistry, type RegistryEntry } from "./registry.ts";
+import { type ChannelInfo, createRegistry, type RegistryEntry } from "./registry.ts";
 import { type PoolRow, renderPool, toolRenderers, type TuiDeps } from "./render.ts";
 import { bindEndpoint, isDeadEndpointError, LINE_CAP_BYTES, makeEndpoint, nowIso, readOneLine, sendEnvelope, ulid } from "./transport.ts";
 
@@ -25,7 +28,7 @@ export interface ComsOptions {
 }
 
 interface Envelope {
-	type: "prompt" | "response" | "ping";
+	type: "prompt" | "response" | "ping" | "post";
 	msg_id: string;
 	sender_session: string;
 	sender_endpoint: string;
@@ -48,6 +51,14 @@ interface ResponseEnvelope extends Envelope {
 	error?: string | null;
 }
 
+interface PostEnvelope extends Envelope {
+	type: "post";
+	channel: string;
+	sender_name: string;
+	sender_cwd: string;
+	message: string;
+}
+
 interface AgentCard {
 	name: string;
 	purpose: string;
@@ -61,6 +72,8 @@ interface JoinOptions {
 	name?: string;
 	project?: string;
 	purpose?: string;
+	/** Channels to be in after joining; defaults to the current ones when the project stays the same. */
+	channels?: string[];
 }
 
 interface Result {
@@ -168,6 +181,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		cwd: string;
 		endpoint: string;
 		started_at: string;
+		/** Channels this agent is in, in the order it joined them. */
+		channels: string[];
 	} | null = null;
 	let currentCtx: any = null;
 	// Once the session has shut down, pi and ctx throw on any use, and a throw
@@ -180,8 +195,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	const peerCards = new Map<string, AgentCard & { staleCount: number }>();
 	const outbound = new Map<string, Outbound>();
 	const inbound = new Map<string, Inbound>();
-	// Hops of replies delivered during the current run; cleared when it settles.
-	const replyHops = new Map<string, number>();
+	// Hops of the replies and posts delivered during the current run, by
+	// msg_id; cleared when the run settles.
+	const chainedHops = new Map<string, number>();
 
 	/** Runs a pi or ctx call unless the session has shut down; false if it didn't happen. */
 	function guarded(fn: () => void): boolean {
@@ -210,28 +226,34 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		return pct;
 	}
 
+	function channelTags(channels: string[]): string {
+		return channels.map((c) => `#${c}`).join(" ");
+	}
+
 	function updateStatus(): void {
 		const self = identity;
 		if (!self) return;
+		const channels = self.channels.length > 0 ? ` · ${channelTags(self.channels)}` : "";
 		const unanswered = inbound.size > 0 ? ` · ${inbound.size} unanswered` : "";
 		guarded(() => {
-			if (currentCtx?.hasUI) currentCtx.ui.setStatus("coms", `📡 ${self.name}@${self.project}${unanswered}`);
+			if (currentCtx?.hasUI) currentCtx.ui.setStatus("coms", `📡 ${self.name}@${self.project}${channels}${unanswered}`);
 		});
 	}
 
 	/**
 	 * Hop count for a message sent now. A send made while handling a message
 	 * continues that message's chain; replies count as a hop, so two agents
-	 * bouncing messages back and forth also hit the limit.
+	 * bouncing messages back and forth also hit the limit. Posts chain the
+	 * same way, so agents answering each other's posts hit it too.
 	 */
 	function chainHops(onBehalfOf?: string): number {
 		if (onBehalfOf) {
-			const parent = inbound.get(onBehalfOf);
-			if (parent) return parent.hops + 1;
+			const parent = inbound.get(onBehalfOf)?.hops ?? chainedHops.get(onBehalfOf);
+			if (parent !== undefined) return parent + 1;
 		}
 		const active = [
 			...[...inbound.values()].filter((i) => i.delivered).map((i) => i.hops),
-			...replyHops.values(),
+			...chainedHops.values(),
 		];
 		return active.length === 0 ? 0 : Math.max(...active) + 1;
 	}
@@ -269,6 +291,21 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			{ deliverAs: "followUp", triggerTurn: true },
 		));
 		if (!queued) log("reply_undeliverable_locally", { msg_id: out.msg_id });
+	}
+
+	/** Queues a channel post into this conversation; false if pi would not take it. */
+	function deliverPost(env: PostEnvelope): boolean {
+		return guarded(() => pi.sendMessage(
+			{
+				customType: "coms-post",
+				content: `📢 #${env.channel} · ${env.sender_name}: ${env.message}\n\n`
+					+ `No reply is required. If you have something #${env.channel} needs, answer it with `
+					+ `coms_post(channel: "${env.channel}", on_behalf_of: "${env.msg_id}"), or ${env.sender_name} privately with coms_send.`,
+				display: true,
+				details: { msg_id: env.msg_id, channel: env.channel, sender: env.sender_name, sender_cwd: env.sender_cwd, hops: env.hops },
+			},
+			{ deliverAs: "followUp", triggerTurn: true },
+		));
 	}
 
 	function settleOutbound(out: Outbound, result: Result): void {
@@ -355,6 +392,19 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		log("outbound_settled", { msg_id: env.msg_id, error: env.error ?? null });
 	}
 
+	function handlePost(socket: net.Socket, env: PostEnvelope): void {
+		const refuse = (error: string) => answer(socket, { type: "nack", msg_id: env.msg_id, error });
+		if (!identity) return refuse("receiver has left coms");
+		if (typeof env.hops !== "number" || env.hops >= maxHops) return refuse(`hop limit reached (${env.hops} >= ${maxHops})`);
+		if (typeof env.channel !== "string" || typeof env.message !== "string" || typeof env.sender_name !== "string") {
+			return refuse("malformed post");
+		}
+		if (!identity.channels.includes(env.channel)) return refuse(`${identity.name} is not in #${env.channel}`);
+		if (!deliverPost(env)) return refuse("receiver could not queue the post");
+		answer(socket, { type: "ack", msg_id: env.msg_id });
+		log("inbound_post", { msg_id: env.msg_id, channel: env.channel, sender: env.sender_name, hops: env.hops });
+	}
+
 	function handlePing(socket: net.Socket, env: Envelope): void {
 		const card: AgentCard = {
 			name: identity?.name ?? "unknown",
@@ -382,6 +432,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			if (parsed.type === "prompt") handlePrompt(socket, parsed);
 			else if (parsed.type === "response") handleResponse(socket, parsed);
 			else if (parsed.type === "ping") handlePing(socket, parsed);
+			else if (parsed.type === "post") handlePost(socket, parsed);
 			else answer(socket, { type: "nack", msg_id: parsed.msg_id, error: "unknown type" });
 		} catch {
 			answer(socket, { type: "nack", msg_id: parsed.msg_id, error: "internal error" });
@@ -511,13 +562,17 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			context_used_pct: contextUsedPct(),
 			queue_depth: inbound.size,
 			heartbeat_at: nowIso(),
+			channels: identity.channels,
 		};
 		registry.write(entry, identity.project);
 	}
 
 	// ━━ Lifecycle ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-	const TOOL_NAMES = ["coms_list", "coms_send", "coms_reply", "coms_await"];
+	const TOOL_NAMES = [
+		"coms_list", "coms_send", "coms_reply", "coms_await",
+		"coms_channels", "coms_channel_create", "coms_channel_join", "coms_channel_leave", "coms_post",
+	];
 	const VALID_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
 	function flag(name: string): string | undefined {
@@ -540,6 +595,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		const tidy = name?.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
 		return tidy || undefined;
 	}
+
+	// The name asked for, recorded so a resume gets it back once a clash has gone.
+	let requestedName = "";
 
 	// Bumped by every join and by shutdown, so a join still waiting on the
 	// socket or on leaving its old identity can tell it has been superseded.
@@ -575,10 +633,14 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			throw new Error(`name "${typedName}" may only use letters, numbers, - and _ (max 32)`);
 		}
 		const desired = typedName ?? identity?.name ?? tidyName(fm.name) ?? `agent-${session_id.slice(-6).toLowerCase()}`;
+		// A rename keeps the channels; channels never cross projects.
+		const wanted = opts.channels ?? (identity?.project === project ? identity.channels : []);
 		if (identity) await leave(`${identity.name} left coms before replying`);
 		if (generation !== joinGeneration) throw new Superseded();
 
 		const name = registry.uniqueName(project, desired);
+		// A channel recorded in the session may have been removed since.
+		const channels = [...new Set(wanted)].filter((c) => VALID_ID.test(c) && registry.readChannel(project, c) !== null);
 		const endpoint = makeEndpoint(comsDir, session_id);
 		fs.mkdirSync(comsDir, { recursive: true, mode: 0o700 });
 		fs.chmodSync(comsDir, 0o700);
@@ -600,7 +662,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			cwd: ctx.cwd ?? process.cwd(),
 			endpoint,
 			started_at: nowIso(),
+			channels,
 		};
+		requestedName = desired;
 		try {
 			writeRegistryEntry();
 		} catch (err) {
@@ -609,8 +673,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			identity = null;
 			throw err;
 		}
-		// The name asked for, so a resume gets it back once a clash has gone.
-		recordMembership({ joined: true, name: desired, project, purpose: identity.purpose });
+		recordJoined();
 		if (name !== desired) log("name_collision", { desired, assigned: name, project });
 		log("join", { session_id, name, project });
 
@@ -650,7 +713,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			}
 		}
 		outbound.clear();
-		replyHops.clear();
+		chainedHops.clear();
 		peerCards.clear();
 		guarded(() => {
 			if (!currentCtx?.hasUI) return;
@@ -668,7 +731,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// record carries the session id it was written in, so a fork (/fork,
 	// /clone, pi --fork), which copies the records but gets a new id, starts
 	// out too.
-	type Membership = { session_id?: string } & (({ joined: true } & Required<JoinOptions>) | { joined: false });
+	// Records written before channels existed have no `channels`.
+	type Membership = { session_id?: string } & (
+		| ({ joined: true; channels?: string[] } & Required<Omit<JoinOptions, "channels">>)
+		| { joined: false }
+	);
 
 	/** Notify, unless pi replaced the session while the command was waiting: its ctx then throws. */
 	function say(ctx: any, text: string, level: "info" | "warning" | "error"): void {
@@ -679,6 +746,17 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	function recordMembership(m: Membership): void {
 		guarded(() => pi.appendEntry("coms-membership", { ...m, session_id: currentCtx?.sessionManager?.getSessionId?.() }));
+	}
+
+	function recordJoined(): void {
+		if (!identity) return;
+		recordMembership({
+			joined: true,
+			name: requestedName,
+			project: identity.project,
+			purpose: identity.purpose,
+			channels: [...identity.channels],
+		});
 	}
 
 	// Reads every entry, not just the current branch: membership belongs to
@@ -706,7 +784,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			opts = { name: flag("coms-name"), project: flag("coms-project"), purpose: flag("coms-purpose") };
 		} else {
 			const last = lastMembership(ctx);
-			if (last?.joined) opts = { name: last.name, project: last.project, purpose: last.purpose };
+			if (last?.joined) opts = { name: last.name, project: last.project, purpose: last.purpose, channels: last.channels ?? [] };
 		}
 		if (!opts) return;
 		try {
@@ -725,8 +803,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		if (m.customType === "coms-inbound") {
 			const msg = inbound.get(m.details?.msg_id);
 			if (msg) msg.delivered = true;
-		} else if (m.customType === "coms-reply" && typeof m.details?.hops === "number") {
-			replyHops.set(m.details.msg_id, m.details.hops);
+		} else if ((m.customType === "coms-reply" || m.customType === "coms-post") && typeof m.details?.hops === "number") {
+			chainedHops.set(m.details.msg_id, m.details.hops);
 		}
 	});
 
@@ -752,7 +830,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// A run that ignored its reminder fails the message so the sender is not
 	// left waiting. An aborted run leaves messages pending for the next run.
 	pi.on("agent_settled", async (event: any) => {
-		replyHops.clear();
+		chainedHops.clear();
 		for (const m of [...inbound.values()]) {
 			if (!m.delivered || !m.reminded) continue;
 			if (event?.aborted) m.reminded = false;
@@ -982,6 +1060,221 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		...renderers?.coms_await,
 	});
 
+	// ━━ Channels ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+	function checkChannelName(name: unknown): string {
+		if (typeof name !== "string" || !VALID_ID.test(name)) {
+			throw new Error(`channel name "${name}" may only use letters, numbers, - and _ (max 32)`);
+		}
+		return name;
+	}
+
+	/** Membership is part of the registry entry and the session record, so both are rewritten. */
+	function setChannels(channels: string[]): void {
+		const self = identity!;
+		const previous = self.channels;
+		self.channels = channels;
+		try {
+			writeRegistryEntry();
+		} catch (err) {
+			self.channels = previous;
+			throw err;
+		}
+		recordJoined();
+		updateStatus();
+		installPoolWidget();
+	}
+
+	function createChannel(name: string, purpose = ""): ChannelInfo {
+		const self = requireIdentity();
+		checkChannelName(name);
+		const info: ChannelInfo = { name, purpose, created_by: self.name, created_at: nowIso() };
+		if (!registry.createChannel(self.project, info)) {
+			throw new Error(`#${name} already exists in project ${self.project}; join it with coms_channel_join`);
+		}
+		log("channel_created", { channel: name });
+		joinChannel(name);
+		return info;
+	}
+
+	/** Joins an existing channel; false if already a member. */
+	function joinChannel(name: string): boolean {
+		const self = requireIdentity();
+		checkChannelName(name);
+		if (!registry.readChannel(self.project, name)) {
+			throw new Error(`no channel #${name} in project ${self.project}; coms_channels lists them, coms_channel_create makes one`);
+		}
+		if (self.channels.includes(name)) return false;
+		setChannels([...self.channels, name]);
+		log("channel_joined", { channel: name });
+		return true;
+	}
+
+	function leaveChannel(name: string): void {
+		const self = requireIdentity();
+		if (!self.channels.includes(name)) throw new Error(`you are not in #${name}`);
+		setChannels(self.channels.filter((c) => c !== name));
+		log("channel_left", { channel: name });
+	}
+
+	/** Channels in the project with their live members, read fresh. */
+	function listChannels() {
+		const self = requireIdentity();
+		const entries = registry.live(self.project);
+		return registry.listChannels(self.project).map((c) => ({
+			...c,
+			members: entries.filter((e) => e.channels?.includes(c.name)).map((e) => e.name).sort(),
+			joined: self.channels.includes(c.name),
+		}));
+	}
+
+	function formatChannels(channels: ReturnType<typeof listChannels>): string {
+		if (channels.length === 0) return "No channels in this project. coms_channel_create makes one.";
+		return channels.map((c) =>
+			`${c.joined ? "●" : "○"} #${c.name}${c.purpose ? ` — ${c.purpose}` : ""} (created by ${c.created_by}) · `
+				+ (c.members.length > 0 ? `members: ${c.members.join(", ")}` : "empty")
+		).join("\n");
+	}
+
+	pi.registerTool({
+		name: "coms_channels",
+		defaultActive: false,
+		label: "Coms Channels",
+		description: "List the channels in your coms project with their purpose, creator and live members. ● marks the ones you are in.",
+		promptSnippet: "List coms channels you can join or post to",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			const channels = listChannels();
+			return { content: text(formatChannels(channels)), details: { channels } };
+		},
+		...renderers?.coms_channels,
+	});
+
+	pi.registerTool({
+		name: "coms_channel_create",
+		defaultActive: false,
+		label: "Coms Channel Create",
+		description: "Create a named channel in your coms project and join it. Names use letters, numbers, - and _ (max 32).",
+		promptSnippet: "Create a named coms channel and join it",
+		parameters: {
+			type: "object",
+			properties: {
+				name: { type: "string", description: "Channel name, e.g. build or review." },
+				purpose: { type: "string", description: "What the channel is for, shown in coms_channels." },
+			},
+			required: ["name"],
+		},
+		async execute(_id: string, params: any) {
+			const info = createChannel(params.name, params.purpose ?? "");
+			return { content: text(`Created and joined #${info.name}.`), details: { channel: info.name } };
+		},
+		...renderers?.coms_channel,
+	});
+
+	pi.registerTool({
+		name: "coms_channel_join",
+		defaultActive: false,
+		label: "Coms Channel Join",
+		description: "Join an existing coms channel so you receive its posts and can post to it.",
+		promptSnippet: "Join a coms channel",
+		parameters: {
+			type: "object",
+			properties: { name: { type: "string", description: "Channel name from coms_channels." } },
+			required: ["name"],
+		},
+		async execute(_id: string, params: any) {
+			const joined = joinChannel(params.name);
+			return { content: text(joined ? `Joined #${params.name}.` : `Already in #${params.name}.`), details: { channel: params.name } };
+		},
+		...renderers?.coms_channel,
+	});
+
+	pi.registerTool({
+		name: "coms_channel_leave",
+		defaultActive: false,
+		label: "Coms Channel Leave",
+		description: "Leave a coms channel. You stop receiving its posts.",
+		parameters: {
+			type: "object",
+			properties: { name: { type: "string", description: "Channel name." } },
+			required: ["name"],
+		},
+		async execute(_id: string, params: any) {
+			leaveChannel(params.name);
+			return { content: text(`Left #${params.name}.`), details: { channel: params.name } };
+		},
+		...renderers?.coms_channel,
+	});
+
+	pi.registerTool({
+		name: "coms_post",
+		defaultActive: false,
+		label: "Coms Post",
+		description:
+			"Post a message to every other member of a coms channel you are in. "
+			+ "Posts are broadcasts: no reply is expected and none comes back.",
+		promptSnippet: "Broadcast a message to a coms channel",
+		promptGuidelines: [
+			"Don't answer every coms post. Use coms_post only when you have something the channel needs; a post needs no acknowledgement.",
+			"When you post while handling a coms post or message, set on_behalf_of to its msg_id.",
+		],
+		parameters: {
+			type: "object",
+			properties: {
+				channel: { type: "string", description: "Channel name, without #." },
+				message: { type: "string", description: "The message to post." },
+				on_behalf_of: { type: "string", description: "msg_id of the coms post or message you are handling, if any." },
+			},
+			required: ["channel", "message"],
+		},
+		async execute(_id: string, params: any) {
+			const self = requireIdentity();
+			const channel = String(params.channel ?? "").replace(/^#/, "");
+			if (!self.channels.includes(channel)) {
+				throw new Error(`you are not in #${channel}; join it with coms_channel_join first`);
+			}
+			const hops = chainHops(params.on_behalf_of);
+			if (hops >= maxHops) throw new Error(`hop limit reached (${hops} >= ${maxHops}); stop posting and report back instead`);
+
+			const msg_id = ulid();
+			const env: PostEnvelope = {
+				type: "post",
+				msg_id,
+				sender_session: self.session_id,
+				sender_endpoint: self.endpoint,
+				sender_name: self.name,
+				sender_cwd: self.cwd,
+				hops,
+				timestamp: nowIso(),
+				channel,
+				message: params.message,
+			};
+			const members = registry.live(self.project)
+				.filter((e) => e.session_id !== self.session_id && e.channels?.includes(channel));
+			const outcomes = await Promise.all(members.map(async (m) => {
+				try {
+					await sendEnvelope(m.endpoint, env);
+					return { name: m.name, error: null as string | null };
+				} catch (err: any) {
+					if (isDeadEndpointError(err)) {
+						registry.remove(m);
+						return { name: m.name, error: "no longer running" };
+					}
+					return { name: m.name, error: String(err?.message ?? err) };
+				}
+			}));
+			const delivered = outcomes.filter((o) => !o.error).map((o) => o.name);
+			const failed = outcomes.filter((o) => o.error).map((o) => ({ name: o.name, error: o.error! }));
+			log("outbound_post", { msg_id, channel, hops, delivered: delivered.length, failed: failed.length });
+			const missed = failed.length > 0 ? ` Not reached: ${failed.map((f) => `${f.name} (${f.error})`).join(", ")}.` : "";
+			const summary = members.length === 0
+				? `Posted to #${channel}, but no other members are in it.`
+				: `Posted to #${channel}: ${delivered.length} of ${members.length} member(s) got it.${missed}`;
+			return { content: text(summary), details: { msg_id, channel, hops, delivered, failed } };
+		},
+		...renderers?.coms_post,
+	});
+
 	/** Splits command arguments on whitespace, keeping quoted strings together. */
 	function parseArgs(args: string): string[] {
 		return [...(args ?? "").matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
@@ -1006,19 +1299,64 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		return opts;
 	}
 
+	/** /coms channel create|join|leave <name> [--purpose "…"] */
+	function channelCommand(tokens: string[]): string {
+		const [action, name, ...rest] = tokens;
+		if (!["create", "join", "leave"].includes(action) || name === undefined || name.startsWith("--")) {
+			throw new Error('usage: /coms channel create|join|leave <name> [--purpose "…"]');
+		}
+		let purpose: string | undefined;
+		for (let i = 0; i < rest.length; i++) {
+			if (rest[i] === "--purpose" && action === "create") {
+				purpose = rest[++i];
+				if (purpose === undefined) throw new Error("--purpose needs a value");
+			} else {
+				throw new Error(`unexpected "${rest[i]}"; quote a purpose with spaces`);
+			}
+		}
+		const channel = name.replace(/^#/, "");
+		if (action === "create") {
+			createChannel(channel, purpose);
+			return `📡 created and joined #${channel}`;
+		}
+		if (action === "join") return joinChannel(channel) ? `📡 joined #${channel}` : `📡 already in #${channel}`;
+		leaveChannel(channel);
+		return `📡 left #${channel}`;
+	}
+
 	function describe(): string {
 		if (!identity) return "📡 coms is off in this session. Join with /coms join [name] [--project p] [--purpose \"…\"]";
+		const channels = identity.channels.length > 0 ? `channels: ${channelTags(identity.channels)}` : "no channels";
 		const waiting = [...outbound.values()].filter((o) => !o.result).map((o) => `→ waiting on ${o.target_name} (${o.msg_id})`);
 		const unanswered = [...inbound.values()].map((m) => `← unanswered from ${m.sender_name} (${m.msg_id})`);
-		return [`📡 ${identity.name}@${identity.project} · ${peerCards.size} peer(s)`, ...waiting, ...unanswered].join("\n");
+		return [`📡 ${identity.name}@${identity.project} · ${peerCards.size} peer(s) · ${channels}`, ...waiting, ...unanswered].join("\n");
+	}
+
+	/** Completes the subcommand, then a channel action, then a channel name. */
+	function completeArgs(prefix: string): string[] {
+		const words = prefix.trimStart().split(/\s+/);
+		const last = words.at(-1) ?? "";
+		const before = words.slice(0, -1).join(" ");
+		const offer = (options: string[]) => options
+			.filter((o) => o.startsWith(last) && o !== last)
+			.map((o) => (before ? `${before} ${o}` : o));
+		if (words.length === 1) return offer(["join", "leave", "channels", "channel"]);
+		if (words[0] !== "channel") return [];
+		if (words.length === 2) return offer(["create", "join", "leave"]);
+		if (words.length !== 3 || !identity) return [];
+		if (words[1] === "leave") return offer(identity.channels);
+		if (words[1] === "join") {
+			return offer(registry.listChannels(identity.project).map((c) => c.name).filter((c) => !identity!.channels.includes(c)));
+		}
+		return [];
 	}
 
 	pi.registerCommand("coms", {
-		description: "Show coms status, or join/leave: /coms join [name] [--project p] [--purpose \"…\"] · /coms leave",
+		description: "Show coms status, or join/leave: /coms join [name] [--project p] [--purpose \"…\"] · /coms leave"
+			+ " · /coms channels · /coms channel create|join|leave <name> [--purpose \"…\"]",
 		// An exact match offers nothing, so Enter submits instead of accepting it.
 		getArgumentCompletions: (prefix: string) => {
-			const typed = prefix.trim();
-			const items = ["join", "leave"].filter((c) => c.startsWith(typed) && c !== typed).map((c) => ({ value: c, label: c }));
+			const items = completeArgs(prefix).map((value) => ({ value, label: value.split(" ").at(-1)! }));
 			return items.length > 0 ? items : null;
 		},
 		handler: async (args: string, ctx: any) => {
@@ -1039,8 +1377,12 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				} else if (sub === undefined) {
 					if (identity) await refreshPool();
 					say(ctx, describe(), "info");
+				} else if (sub === "channels") {
+					say(ctx, formatChannels(listChannels()), "info");
+				} else if (sub === "channel") {
+					say(ctx, channelCommand(rest), "info");
 				} else {
-					say(ctx, `unknown subcommand "${sub}"; use /coms, /coms join or /coms leave`, "warning");
+					say(ctx, `unknown subcommand "${sub}"; use /coms, /coms join, /coms leave, /coms channels or /coms channel`, "warning");
 				}
 			} catch (err: any) {
 				// Whatever cancelled the join has already told the user what happened.

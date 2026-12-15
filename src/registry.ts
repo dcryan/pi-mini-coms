@@ -1,5 +1,7 @@
 // Peer discovery: one JSON file per live agent under
-// <comsDir>/projects/<project>/agents/<name>.json.
+// <comsDir>/projects/<project>/agents/<name>.json, and one per channel under
+// <comsDir>/projects/<project>/channels/<name>.json. Channel membership lives
+// in each agent's own entry, so it goes when the agent does.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -20,6 +22,15 @@ export interface RegistryEntry {
 	context_used_pct?: number;
 	queue_depth?: number;
 	heartbeat_at?: string;
+	/** Channels this agent is in. */
+	channels?: string[];
+}
+
+export interface ChannelInfo {
+	name: string;
+	purpose: string;
+	created_by: string;
+	created_at: string;
 }
 
 export function createRegistry(comsDir: string) {
@@ -27,6 +38,8 @@ export function createRegistry(comsDir: string) {
 	const socketsDir = path.join(comsDir, "sockets");
 	const agentsDir = (project: string) => path.join(projectsRoot, project, "agents");
 	const entryPath = (project: string, name: string) => path.join(agentsDir(project), `${name}.json`);
+	const channelsDir = (project: string) => path.join(projectsRoot, project, "channels");
+	const channelPath = (project: string, name: string) => path.join(channelsDir(project), `${name}.json`);
 
 	function write(entry: RegistryEntry, project: string): string {
 		fs.mkdirSync(agentsDir(project), { recursive: true });
@@ -106,7 +119,49 @@ export function createRegistry(comsDir: string) {
 		return live(project).find((e) => e.name === target || e.session_id === target) ?? null;
 	}
 
-	return { write, remove, read, live, uniqueName, resolve };
+	/** Writes a channel's file; false if the channel already exists. */
+	function createChannel(project: string, info: ChannelInfo): boolean {
+		fs.mkdirSync(channelsDir(project), { recursive: true });
+		const final = channelPath(project, info.name);
+		const tmp = `${final}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, JSON.stringify(info, null, 2));
+		// link() fails if the file exists, so two agents creating the same
+		// channel at once can't both win.
+		try {
+			fs.linkSync(tmp, final);
+			return true;
+		} catch (e: any) {
+			if (e?.code === "EEXIST") return false;
+			throw e;
+		} finally {
+			try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+		}
+	}
+
+	function readChannel(project: string, name: string): ChannelInfo | null {
+		try {
+			const parsed = JSON.parse(fs.readFileSync(channelPath(project, name), "utf-8"));
+			return parsed && parsed.name === name ? parsed : null;
+		} catch {
+			return null;
+		}
+	}
+
+	function listChannels(project: string): ChannelInfo[] {
+		let files: string[];
+		try {
+			files = fs.readdirSync(channelsDir(project));
+		} catch {
+			return [];
+		}
+		return files
+			.filter((f) => f.endsWith(".json"))
+			.map((f) => readChannel(project, f.slice(0, -".json".length)))
+			.filter((c): c is ChannelInfo => c !== null)
+			.sort((a, b) => a.name.localeCompare(b.name));
+	}
+
+	return { write, remove, read, live, uniqueName, resolve, createChannel, readChannel, listChannels };
 }
 
 export type Registry = ReturnType<typeof createRegistry>;

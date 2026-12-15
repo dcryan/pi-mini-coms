@@ -138,5 +138,34 @@ export function toolRenderers(tui: TuiDeps) {
 			renderResult: (result: any, _options: any, theme: any) =>
 				errorOr(result, theme, () => theme.fg("success", "✓ reply received")),
 		},
+		coms_channels: {
+			renderCall: (_args: any, theme: any) => new Text(title(theme, "coms_channels"), 0, 0),
+			renderResult: (result: any, options: any, theme: any) => {
+				const channels: any[] = result.details?.channels ?? [];
+				const header = theme.fg("accent", `📡 ${channels.length} channel(s)`);
+				if (!options.expanded || channels.length === 0) return new Text(header, 0, 0);
+				const rows = channels.map((c) =>
+					`${c.joined ? theme.fg("success", "●") : theme.fg("dim", "○")} ${theme.fg("accent", `#${c.name}`)} `
+						+ theme.fg("dim", c.members.length > 0 ? c.members.join(", ") : "empty")
+				);
+				return new Text([header, ...rows].join("\n"), 0, 0);
+			},
+		},
+		// Shared by coms_channel_create, coms_channel_join and coms_channel_leave.
+		coms_channel: {
+			renderResult: (result: any, _options: any, theme: any) =>
+				errorOr(result, theme, () => theme.fg("success", "✓ ") + theme.fg("muted", result.content?.[0]?.text ?? "")),
+		},
+		coms_post: {
+			renderCall: (args: any, theme: any) =>
+				new Text(title(theme, "coms_post ") + theme.fg("accent", `#${String(args.channel ?? "?").replace(/^#/, "")}`)
+					+ theme.fg("dim", " — ") + theme.fg("muted", preview(args.message)), 0, 0),
+			renderResult: (result: any, _options: any, theme: any) =>
+				errorOr(result, theme, () => {
+					const d = result.details;
+					const failed = d.failed.length > 0 ? theme.fg("warning", `  ${d.failed.length} not reached`) : "";
+					return theme.fg("success", "📢 ") + theme.fg("accent", `#${d.channel}`) + theme.fg("dim", `  ${d.delivered.length} got it`) + failed;
+				}),
+		},
 	};
 }
