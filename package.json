@@ -1,12 +1,13 @@
 {
-  "name": "pi-coms",
+  "name": "pi-mini-coms",
   "version": "0.1.0",
   "private": true,
   "description": "Peer-to-peer messaging between pi sessions on the same machine",
+  "homepage": "https://github.com/dcryan/pi-mini-coms#readme",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dcryan/pi-coms.git"
+    "url": "git+https://github.com/dcryan/pi-mini-coms.git"
   },
   "keywords": [
     "pi-package",

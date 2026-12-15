@@ -1,4 +1,4 @@
-# pi-coms
+# pi-mini-coms
 
 Peer-to-peer messaging between pi sessions on the same machine. Each session listens on a Unix socket and finds its peers through registry files in `~/.pi/coms/`.
 
@@ -9,17 +9,17 @@ Forked from `extensions/coms.ts` in [disler/pi-vs-claude-code](https://github.co
 Sessions only join coms when you ask. Start them with `--coms-name` (or `--coms` for a generated name):
 
 ```bash
-pi -e git:github.com/dcryan/pi-coms --coms-name planner --coms-purpose "Plans the work"
-pi -e git:github.com/dcryan/pi-coms --coms-name coder   --coms-purpose "Writes the code"
+pi -e git:github.com/dcryan/pi-mini-coms --coms-name planner --coms-purpose "Plans the work"
+pi -e git:github.com/dcryan/pi-mini-coms --coms-name coder   --coms-purpose "Writes the code"
 ```
 
-Or install it once. Every session then has pi-coms loaded but switched off: no socket, no registry entry, and the coms tools hidden from the model until it joins.
+Or install it once. Every session then has pi-mini-coms loaded but switched off: no socket, no registry entry, and the coms tools hidden from the model until it joins.
 
 ```bash
-pi install git:github.com/dcryan/pi-coms
+pi install git:github.com/dcryan/pi-mini-coms
 ```
 
-A session that's already running can join from inside, after `/reload` if pi-coms was installed after it started:
+A session that's already running can join from inside, after `/reload` if pi-mini-coms was installed after it started:
 
 ```text
 /coms join planner --project shop --purpose "Plans the work"
@@ -43,7 +43,7 @@ Membership belongs to the conversation, recorded in the session file:
 
 The `--coms` flags only apply when pi starts. Given with `pi -c`, they win over the conversation's record.
 
-From a clone, use `pi -e ./pi-coms`.
+From a clone, use `pi -e ./pi-mini-coms`.
 
 | Flag | Default |
 |---|---|
