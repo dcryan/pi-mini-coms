@@ -19,6 +19,8 @@ import { bindEndpoint, isDeadEndpointError, LINE_CAP_BYTES, makeEndpoint, nowIso
 export interface ComsOptions {
 	comsDir?: string;
 	maxHops?: number;
+	/** Posts reach every member, so a chain of posts fans out; it is cut off much sooner than a chain of messages. */
+	maxPostHops?: number;
 	timeoutMs?: number;
 	pingIntervalMs?: number;
 	pingTimeoutMs?: number;
@@ -156,6 +158,7 @@ function frontmatterFromArgv(argv: string[]): { name?: string; description?: str
 export function installComs(pi: any, options: ComsOptions = {}) {
 	const comsDir = options.comsDir ?? process.env.PI_COMS_DIR ?? path.join(os.homedir(), ".pi", "coms");
 	const maxHops = options.maxHops ?? (Number(process.env.PI_COMS_MAX_HOPS) || 8);
+	const maxPostHops = Math.min(maxHops, options.maxPostHops ?? (Number(process.env.PI_COMS_MAX_POST_HOPS) || 3));
 	const timeoutMs = options.timeoutMs ?? (Number(process.env.PI_COMS_TIMEOUT_MS) || 1_800_000);
 	const pingIntervalMs = options.pingIntervalMs ?? (Number(process.env.PI_COMS_PING_INTERVAL_MS) || 10_000);
 	const pingTimeoutMs = options.pingTimeoutMs ?? 2_000;
@@ -335,6 +338,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	/** Tells the sender this message will not be answered, then forgets it. */
 	async function failInbound(msg: Inbound, error: string, self = identity!): Promise<void> {
+		// Still part of this run's chain, so a send or post made afterwards continues its count
+		chainedHops.set(msg.msg_id, msg.hops);
 		inbound.delete(msg.msg_id);
 		updateStatus();
 		try {
@@ -396,7 +401,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	function handlePost(socket: net.Socket, env: PostEnvelope): void {
 		const refuse = (error: string) => answer(socket, { type: "nack", msg_id: env.msg_id, error });
 		if (!identity) return refuse("receiver has left coms");
-		if (typeof env.hops !== "number" || env.hops >= maxHops) return refuse(`hop limit reached (${env.hops} >= ${maxHops})`);
+		if (typeof env.hops !== "number" || env.hops >= maxPostHops) return refuse(`post hop limit reached (${env.hops} >= ${maxPostHops})`);
 		if (typeof env.channel !== "string" || typeof env.message !== "string" || typeof env.sender_name !== "string") {
 			return refuse("malformed post");
 		}
@@ -605,7 +610,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	let joinGeneration = 0;
 	let joinsInFlight = 0;
 	/** Thrown by a join that a later join, a leave or a shutdown has cancelled. */
-	class Superseded extends Error {}
+	class Superseded extends Error {
+		constructor() {
+			super("join cancelled by a later join, a leave or shutdown");
+		}
+	}
 
 	/**
 	 * Opens this session's socket, registers it and records the membership in
@@ -641,7 +650,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 		const name = registry.uniqueName(project, desired);
 		// A channel recorded in the session may have been removed since.
-		const channels = [...new Set(wanted)].filter((c) => VALID_ID.test(c) && registry.readChannel(project, c) !== null);
+		const channels = [...new Set(wanted.filter((c) => typeof c === "string" && VALID_ID.test(c)).map((c) => c.toLowerCase()))]
+			.filter((c) => registry.readChannel(project, c) !== null);
 		const endpoint = makeEndpoint(comsDir, session_id);
 		fs.mkdirSync(comsDir, { recursive: true, mode: 0o700 });
 		fs.chmodSync(comsDir, 0o700);
@@ -783,6 +793,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		let opts: JoinOptions | undefined;
 		if (reason === "startup" && (pi.getFlag("coms") === true || flag("coms-name"))) {
 			opts = { name: flag("coms-name"), project: flag("coms-project"), purpose: flag("coms-purpose") };
+			// pi -c with flags: no flag sets channels, so the conversation's carry over within the same project
+			const last = lastMembership(ctx);
+			if (last?.joined && (opts.project ?? "default") === last.project) opts.channels = last.channels ?? [];
 		} else {
 			const last = lastMembership(ctx);
 			if (last?.joined) opts = { name: last.name, project: last.project, purpose: last.purpose, channels: last.channels ?? [] };
@@ -1004,6 +1017,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 					throw new Error("this message asked for JSON; send the response as valid JSON text");
 				}
 			}
+			// Still part of this run's chain, so a send or post made after replying continues its count
+			chainedHops.set(msg.msg_id, msg.hops);
 			inbound.delete(msg.msg_id);
 			updateStatus();
 			try {
@@ -1066,11 +1081,13 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	// ━━ Channels ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+	/** A valid channel name, lowercased: file names can't be trusted to tell Build from build (macOS can't). */
 	function checkChannelName(name: unknown): string {
-		if (typeof name !== "string" || !VALID_ID.test(name)) {
+		const plain = typeof name === "string" ? name.replace(/^#/, "") : name;
+		if (typeof plain !== "string" || !VALID_ID.test(plain)) {
 			throw new Error(`channel name "${name}" may only use letters, numbers, - and _ (max 32)`);
 		}
-		return name;
+		return plain.toLowerCase();
 	}
 
 	/** Membership is part of the registry entry and the session record, so both are rewritten. */
@@ -1089,9 +1106,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		installPoolWidget();
 	}
 
-	function createChannel(name: string, purpose = ""): ChannelInfo {
+	function createChannel(given: string, purpose = ""): ChannelInfo {
 		const self = requireIdentity();
-		checkChannelName(name);
+		const name = checkChannelName(given);
 		const info: ChannelInfo = { name, purpose, created_by: self.name, created_at: nowIso() };
 		if (!registry.createChannel(self.project, info)) {
 			throw new Error(`#${name} already exists in project ${self.project}; join it with coms_channel_join`);
@@ -1102,9 +1119,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	}
 
 	/** Joins an existing channel; false if already a member. */
-	function joinChannel(name: string): boolean {
+	function joinChannel(given: string): boolean {
 		const self = requireIdentity();
-		checkChannelName(name);
+		const name = checkChannelName(given);
 		if (!registry.readChannel(self.project, name)) {
 			throw new Error(`no channel #${name} in project ${self.project}; coms_channels lists them, coms_channel_create makes one`);
 		}
@@ -1114,8 +1131,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		return true;
 	}
 
-	function leaveChannel(name: string): void {
+	function leaveChannel(given: string): void {
 		const self = requireIdentity();
+		const name = checkChannelName(given);
 		if (!self.channels.includes(name)) throw new Error(`you are not in #${name}`);
 		setChannels(self.channels.filter((c) => c !== name));
 		log("channel_left", { channel: name });
@@ -1188,7 +1206,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		},
 		async execute(_id: string, params: any) {
 			const joined = joinChannel(params.name);
-			return { content: text(joined ? `Joined #${params.name}.` : `Already in #${params.name}.`), details: { channel: params.name } };
+			const name = checkChannelName(params.name);
+			return { content: text(joined ? `Joined #${name}.` : `Already in #${name}.`), details: { channel: name } };
 		},
 		...renderers?.coms_channel,
 	});
@@ -1205,7 +1224,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		},
 		async execute(_id: string, params: any) {
 			leaveChannel(params.name);
-			return { content: text(`Left #${params.name}.`), details: { channel: params.name } };
+			const name = checkChannelName(params.name);
+			return { content: text(`Left #${name}.`), details: { channel: name } };
 		},
 		...renderers?.coms_channel,
 	});
@@ -1233,12 +1253,14 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		},
 		async execute(_id: string, params: any) {
 			const self = requireIdentity();
-			const channel = String(params.channel ?? "").replace(/^#/, "");
+			const channel = checkChannelName(String(params.channel ?? ""));
 			if (!self.channels.includes(channel)) {
 				throw new Error(`you are not in #${channel}; join it with coms_channel_join first`);
 			}
 			const hops = chainHops(params.on_behalf_of);
-			if (hops >= maxHops) throw new Error(`hop limit reached (${hops} >= ${maxHops}); stop posting and report back instead`);
+			if (hops >= maxPostHops) {
+				throw new Error(`post hop limit reached (${hops} >= ${maxPostHops}): posts made in answer to posts stop here so a channel can't set itself off; report back, or message one agent with coms_send`);
+			}
 
 			const msg_id = ulid();
 			const env: PostEnvelope = {

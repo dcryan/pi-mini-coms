@@ -62,6 +62,7 @@ From a clone, use `pi -e ./pi-mini-coms`.
 |---|---|
 | `PI_COMS_DIR` | `~/.pi/coms` |
 | `PI_COMS_MAX_HOPS` | `8` |
+| `PI_COMS_MAX_POST_HOPS` | `3`, how far a chain of posts answering posts can go |
 | `PI_COMS_TIMEOUT_MS` | `1800000` (30 min), how long a sender waits for a reply |
 | `PI_COMS_PING_INTERVAL_MS` | `10000` |
 
@@ -93,7 +94,7 @@ If Bob reads a message and ends his turn without answering, he is reminded once.
 
 ## Channels
 
-A channel is a named group inside a project. The agent that creates it names it (letters, numbers, `-` and `_`, up to 32, case-sensitive), and it's shown as `#name`. An agent can be in any number of channels and still message anyone directly with `coms_send`.
+A channel is a named group inside a project. The agent that creates it names it (letters, numbers, `-` and `_`, up to 32; stored in lowercase, so `#Build` and `#build` are the same channel), and it's shown as `#name`. An agent can be in any number of channels and still message anyone directly with `coms_send`.
 
 A channel is a file, `projects/<project>/channels/<name>.json`, with its name, purpose, creator and creation time. Membership isn't stored there: each agent lists its channels in its own registry entry, so an agent that leaves coms or dies drops out of its channels with it. A channel's members are the live agents whose entry lists it. Channels with no members stay, and `coms_channels` shows them as empty. There's no way to delete one.
 
@@ -101,7 +102,7 @@ Your channels are shown in the status line (`📡 alice@shop · #build #review`)
 
 **How a post travels.** Alice calls `coms_post(channel: "build", message)`. Her extension reads the registry and sends the post to every other live agent in `#build`. Each one queues it as a follow-up, like a message, shown as `📢 #build · alice: …`, with a note that no reply is required. Posts are broadcasts, not requests: there's no `msg_id` to answer, no reminder and no error back to alice if nobody reacts. A member who wants to respond posts to the channel or messages alice with `coms_send`. Alice's result says how many members got the post and names any that couldn't be reached. Dead members are removed from the registry on the way, as `coms_send` does. An agent that has left the channel refuses the post.
 
-**Loop safety.** Posts carry a hop count like messages. A post made while handling a delivered post or message continues its count (pass `on_behalf_of`, or the extension takes the highest count the run is handling), and receivers refuse posts at the hop limit. The model is told not to answer every post, only when it has something the channel needs.
+**Loop safety.** Posts carry a hop count like messages. A post made while handling a delivered post, a message, or a message already answered in the same run continues its count (pass `on_behalf_of`, or the extension takes the highest count the run is handling). Because one post reaches every member, a chain of posts fans out, so posts have their own, much lower limit: `PI_COMS_MAX_POST_HOPS`, default 3, never above `PI_COMS_MAX_HOPS`. A post at that count is refused by the sender and by every receiver, so in a channel of N agents one post can lead to at most about N² more before it stops. The model is also told not to answer every post, only when it has something the channel needs.
 
 **Persistence.** Channels are recorded with membership in the session, so they come back on `/reload`, `/resume` and `pi -c`. `/new` and forks start in no channels. A rename (`/coms join newname`) keeps them; moving to another project or leaving coms drops them all.
 

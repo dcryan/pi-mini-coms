@@ -1047,7 +1047,7 @@ test("a receiver that has left the channel refuses the post", async () => {
 });
 
 test("the hop limit stops agents answering each other's posts forever", async () => {
-	const { a, b } = await trio({ maxHops: 4 });
+	const { a, b } = await trio({ maxHops: 8, maxPostHops: 4 });
 	let [from, to] = [a, b];
 	let onBehalfOf: string | undefined;
 	let hops = -1;
@@ -1239,4 +1239,70 @@ test("a reply or post arriving after shutdown doesn't throw out of a callback", 
 		process.off("uncaughtException", onError);
 		process.off("unhandledRejection", onError);
 	}
+});
+
+test("posts have their own low hop limit, since each one reaches every member", async () => {
+	const { a, b } = await trio();
+	let onBehalfOf: string | undefined;
+	let [from, to] = [a, b];
+	const counts: number[] = [];
+	for (let round = 0; round < 10; round++) {
+		try {
+			counts.push((await from.tool("coms_post", { channel: "build", message: `round ${round}`, on_behalf_of: onBehalfOf })).details.hops);
+		} catch (err: any) {
+			assert.match(err.message, /post hop limit reached \(3 >= 3\)/);
+			break;
+		}
+		onBehalfOf = to.queued[0].message.details.msg_id;
+		await to.deliver();
+		[from, to] = [to, from];
+	}
+	assert.deepEqual(counts, [0, 1, 2], "the default stops a chain of posts after three");
+});
+
+test("a send or post made after replying continues the answered message's hop count", async () => {
+	const { a, b } = await trio();
+	const sent = await a.tool("coms_send", { target: "bob", message: "status?" });
+	await until(() => b.queued.length === 1);
+	await b.deliver();
+	await b.tool("coms_reply", { msg_id: sent.details.msg_id, response: "green" });
+	const posted = await b.tool("coms_post", { channel: "build", message: "green", on_behalf_of: sent.details.msg_id });
+	assert.equal(posted.details.hops, sent.details.hops + 1);
+	const followUp = await b.tool("coms_send", { target: "alice", message: "anything else?" });
+	assert.equal(followUp.details.hops, sent.details.hops + 1, "without on_behalf_of the answered message still counts in this run");
+});
+
+test("channel names are case-insensitive, so Build and build are one channel", async () => {
+	const { a, b } = await trio();
+	await assert.rejects(b.tool("coms_channel_create", { name: "Build" }), /#build already exists/);
+	assert.match((await b.tool("coms_channel_join", { name: "#BUILD" })).content[0].text, /^Already in #build\./);
+	const posted = await a.tool("coms_post", { channel: "Build", message: "hi" });
+	assert.deepEqual(posted.details.delivered, ["bob"]);
+	await b.tool("coms_channel_leave", { name: "BUILD" });
+	assert.deepEqual(b.state.identity.channels, []);
+});
+
+test("a cancelled join reports why to an extension that asked for it", async () => {
+	const a = await agent(null);
+	agents.push(a);
+	const results: any[] = [];
+	a.events.emit("pi-mini-coms:join", { name: "first", done: (err: any) => results.push(err) });
+	a.events.emit("pi-mini-coms:join", { name: "second", done: (err: any) => results.push(err) });
+	await until(() => results.length === 2);
+	const cancelled = results.find((err) => err);
+	assert.match(cancelled.message, /join cancelled by a later join, a leave or shutdown/);
+	assert.equal(a.state.identity.name, "second");
+});
+
+test("pi -c with coms flags keeps the conversation's channels in the same project", async () => {
+	const file = "/tmp/session-flags-channels.jsonl";
+	const a = await agent("alice", {}, {}, { file });
+	const b = await agent("bob");
+	agents.push(b);
+	await a.tool("coms_channel_create", { name: "build" });
+	await a.shutdown();
+	const resumed = await agent(null, {}, { "coms-name": "planner" }, { file, start: { reason: "startup" } });
+	agents.push(resumed);
+	assert.equal(resumed.state.identity.name, "planner");
+	assert.deepEqual(resumed.state.identity.channels, ["build"]);
 });
