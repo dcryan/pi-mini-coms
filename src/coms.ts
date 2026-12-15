@@ -189,6 +189,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// from a timer or socket callback would take the whole pi process down.
 	// Everything that can run after shutdown checks this first.
 	let disposed = false;
+	const eventUnsubscribers: (() => void)[] = [];
 	let server: net.Server | null = null;
 	let pingTimer: ReturnType<typeof setInterval> | null = null;
 	let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -840,6 +841,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	pi.on("session_shutdown", async () => {
 		joinGeneration++;
+		for (const unsubscribe of eventUnsubscribers.splice(0)) {
+			try { unsubscribe(); } catch { /* bus already gone */ }
+		}
 		// leave() tears down synchronously, then waits on the senders of
 		// unanswered messages; pi and ctx must not be touched once it returns.
 		const leaving = identity ? leave(`${identity.name} shut down before replying`) : Promise.resolve();
@@ -1273,6 +1277,38 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			return { content: text(summary), details: { msg_id, channel, hops, delivered, failed } };
 		},
 		...renderers?.coms_post,
+	});
+
+	// ━━ Other extensions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+	// pi.events is shared by every extension in the process. Handlers are
+	// unsubscribed at session_shutdown, so a stale instance never answers.
+	function onEvent(channel: string, handler: (data: any) => void): void {
+		const unsubscribe = pi.events?.on?.(channel, handler);
+		if (typeof unsubscribe === "function") eventUnsubscribers.push(unsubscribe);
+	}
+
+	/** pi-mini-coms:identity {reply(info)}: answered synchronously, null when not joined. */
+	onEvent("pi-mini-coms:identity", (data) => {
+		if (disposed || typeof data?.reply !== "function") return;
+		data.reply(identity ? { name: identity.name, project: identity.project, session_id: identity.session_id } : null);
+	});
+
+	/** pi-mini-coms:join {name?, project?, purpose?, done?(err|null)}: joins as /coms join would. */
+	onEvent("pi-mini-coms:join", (data) => {
+		if (disposed) return;
+		const done = (err: Error | null) => {
+			if (typeof data?.done !== "function") return;
+			try { data.done(err); } catch { /* the caller's problem */ }
+		};
+		const opts: JoinOptions = {};
+		for (const key of ["name", "project", "purpose"] as const) {
+			if (typeof data?.[key] === "string") opts[key] = data[key];
+		}
+		join(currentCtx ?? {}, opts).then(
+			() => done(null),
+			(err) => done(err instanceof Error ? err : new Error(String(err))),
+		);
 	});
 
 	/** Splits command arguments on whitespace, keeping quoted strings together. */

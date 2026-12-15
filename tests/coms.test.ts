@@ -1151,6 +1151,39 @@ test("/coms lists channels and completes channel subcommands", async () => {
 	assert.equal(b.complete("channel leave build"), null);
 });
 
+// ━━ Other extensions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+test("pi-mini-coms:identity answers synchronously with who this session is", async () => {
+	const a = await agent("alice");
+	const d = await agent(null);
+	agents.push(a, d);
+	let info: any = "unanswered";
+	a.events.emit("pi-mini-coms:identity", { reply: (i: any) => { info = i; } });
+	assert.deepEqual(info, { name: "alice", project: "test", session_id: a.state.identity!.session_id });
+	d.events.emit("pi-mini-coms:identity", { reply: (i: any) => { info = i; } });
+	assert.equal(info, null);
+
+	// Unsubscribed at shutdown: a stale instance doesn't answer.
+	await a.shutdown();
+	info = "unanswered";
+	a.events.emit("pi-mini-coms:identity", { reply: (i: any) => { info = i; } });
+	assert.equal(info, "unanswered");
+});
+
+test("pi-mini-coms:join joins as /coms join would", async () => {
+	const d = await agent(null, {}, {}, { file: "/sessions/ev.jsonl" });
+	agents.push(d);
+	const err = await new Promise((done) => d.events.emit("pi-mini-coms:join", { name: "worker", project: "shop", purpose: "Runs tasks", done }));
+	assert.equal(err, null);
+	const self = d.state.identity!;
+	assert.deepEqual([self.name, self.project, self.purpose], ["worker", "shop", "Runs tasks"]);
+	assert.ok(d.entries.some((e) => e.customType === "coms-membership" && e.data.joined && e.data.name === "worker"));
+
+	const bad = await new Promise((done) => d.events.emit("pi-mini-coms:join", { name: "../x", done }));
+	assert.match(String((bad as Error).message), /may only use/);
+	assert.equal(d.state.identity!.name, "worker");
+});
+
 // ━━ After shutdown ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 /** Opens a connection now and returns a function that sends one envelope on it later. */
