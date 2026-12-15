@@ -7,6 +7,9 @@ import * as path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { installComs } from "../src/coms.ts";
 import { createRegistry } from "../src/registry.ts";
+import { sendEnvelope } from "../src/transport.ts";
+
+const ALL_TOOLS = ["coms_await", "coms_list", "coms_reply", "coms_send"];
 
 let comsDir: string;
 let agents: Agent[] = [];
@@ -42,6 +45,19 @@ async function agent(
 	const commands = new Map<string, any>();
 	const notices: { text: string; level: string }[] = [];
 	let stale = false;
+	// After session_shutdown pi makes the extension's pi and ctx throw on any use.
+	let dead = false;
+	const live = () => {
+		if (dead) throw new Error("this extension instance has been shut down");
+	};
+	const listeners = new Map<string, Set<Function>>();
+	const events = {
+		emit: (channel: string, data: unknown) => { for (const fn of listeners.get(channel) ?? []) fn(data); },
+		on: (channel: string, fn: Function) => {
+			listeners.set(channel, (listeners.get(channel) ?? new Set()).add(fn));
+			return () => listeners.get(channel)!.delete(fn);
+		},
+	};
 	let activeTools = new Set(["read", "bash"]);
 	const flags: Record<string, unknown> = { "coms-project": "test", ...(name ? { "coms-name": name } : {}), ...extraFlags };
 	// Messages pi has queued for the model but not yet emitted.
@@ -49,20 +65,21 @@ async function agent(
 	const transcript: any[] = [];
 	const entries = session.file ? (sessions.get(session.file) ?? sessions.set(session.file, []).get(session.file)!) : [];
 	const pi = {
+		events,
 		on: (event: string, fn: Function) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
 		registerTool: (def: any) => {
 			tools.set(def.name, def);
 			if (def.defaultActive !== false) activeTools.add(def.name);
 		},
-		getActiveTools: () => [...activeTools],
-		setActiveTools: (names: string[]) => { activeTools = new Set(names.filter((n) => tools.has(n) || ["read", "bash"].includes(n))); },
+		getActiveTools: () => (live(), [...activeTools]),
+		setActiveTools: (names: string[]) => { live(); activeTools = new Set(names.filter((n) => tools.has(n) || ["read", "bash"].includes(n))); },
 		registerFlag: () => {},
 		getFlag: (n: string) => flags[n],
 		registerCommand: (n: string, def: any) => commands.set(n, def),
-		appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
-		sendMessage: (message: any, options: any) => queued.push({ message, options }),
+		appendEntry: (customType: string, data: unknown) => (live(), entries.push({ type: "custom", customType, data })),
+		sendMessage: (message: any, options: any) => (live(), queued.push({ message, options })),
 	};
-	const ctx = {
+	const ctxTarget = {
 		hasUI: false,
 		cwd: "/tmp",
 		model: { id: "test-model" },
@@ -84,6 +101,7 @@ async function agent(
 			getBranch: session.branch ?? (() => entries),
 		},
 	};
+	const ctx = new Proxy(ctxTarget, { get: (t, k) => (live(), (t as any)[k]) });
 	const state = installComs(pi, { comsDir, pingIntervalMs: 60_000, ...opts });
 	const emit = async (event: string, payload: any = {}) => {
 		let result;
@@ -118,7 +136,13 @@ async function agent(
 			return decision;
 		},
 		settled: (aborted = false) => emit("agent_settled", { aborted }),
-		shutdown: () => emit("session_shutdown", { reason: "quit" }),
+		events,
+		/** The custom entries this session has recorded. */
+		entries,
+		shutdown: async () => {
+			await emit("session_shutdown", { reason: "quit" });
+			dead = true;
+		},
 		/**
 		 * /new, /resume, /fork or /reload: pi shuts this extension instance
 		 * down and starts a fresh one in the same process.
@@ -126,6 +150,7 @@ async function agent(
 		replace: async (reason: "new" | "resume" | "fork" | "reload", nextFile = session.file) => {
 			await emit("session_shutdown", { reason });
 			stale = true;
+			dead = true;
 			// A fork starts as a copy of the conversation, records included.
 			if (reason === "fork") sessions.set(nextFile!, [...entries]);
 			const start = reason === "reload" ? { reason } : { reason, previousSessionFile: session.file };
@@ -524,7 +549,7 @@ test("--coms joins at startup with a generated name", async () => {
 	const c = await agent(null, {}, { coms: true });
 	agents.push(c);
 	assert.match(c.state.identity!.name, /^agent-[0-9a-z]{6}$/);
-	assert.deepEqual(c.activeComsTools(), ["coms_await", "coms_list", "coms_reply", "coms_send"]);
+	assert.deepEqual(c.activeComsTools(), ALL_TOOLS);
 });
 
 test("/coms join brings a running session into coms", async () => {
@@ -533,7 +558,7 @@ test("/coms join brings a running session into coms", async () => {
 	agents.push(a, d);
 	await d.command('join carol --project test --purpose "Reviews code"');
 	assert.equal(d.notices.at(-1)!.text, "📡 joined coms as carol@test");
-	assert.deepEqual(d.activeComsTools(), ["coms_await", "coms_list", "coms_reply", "coms_send"]);
+	assert.deepEqual(d.activeComsTools(), ALL_TOOLS);
 	assert.equal(readEntry("carol").purpose, "Reviews code");
 
 	const list = await a.tool("coms_list", {});
@@ -914,5 +939,59 @@ test("/coms leave that finishes after /new doesn't throw on the replaced session
 		assert.deepEqual(b.notices, []);
 	} finally {
 		hung.close();
+	}
+});
+
+// ━━ After shutdown ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/** Opens a connection now and returns a function that sends one envelope on it later. */
+async function openConnection(endpoint: string) {
+	const sock = net.createConnection({ path: endpoint });
+	await new Promise((r) => sock.once("connect", r));
+	return (envelope: object) => new Promise<any>((resolve) => {
+		sock.once("data", (d) => resolve(JSON.parse(String(d))));
+		sock.once("close", () => resolve(null));
+		sock.write(JSON.stringify(envelope) + "\n");
+	});
+}
+
+test("a reply or message arriving after shutdown doesn't throw out of a callback", async () => {
+	const uncaught: unknown[] = [];
+	const onError = (e: unknown) => uncaught.push(e);
+	process.on("uncaughtException", onError);
+	process.on("unhandledRejection", onError);
+	let hung: Awaited<ReturnType<typeof fakePeer>> | undefined;
+	try {
+		const { a, b } = await pair({ pingIntervalMs: 20, pingTimeoutMs: 150 });
+		hung = await fakePeer("hung", () => {});
+		writeEntry({ name: "hung", endpoint: hung.endpoint });
+		const sent = await a.tool("coms_send", { target: "bob", message: "hello" });
+		await until(() => b.queued.length === 1);
+		// Connections pi had accepted before shutdown stay open after the
+		// server closes, so envelopes can still arrive through them.
+		const { endpoint } = readEntry("alice");
+		const sendLater = await Promise.all([1, 2, 3].map(() => openConnection(endpoint)));
+		await new Promise((r) => setTimeout(r, 40)); // a ping to the hung peer is now in flight
+
+		await a.shutdown(); // from here a's pi and ctx throw on any use
+
+		const base = { sender_session: "S-bob", sender_endpoint: readEntry("bob").endpoint, sender_name: "bob", sender_cwd: "/tmp", hops: 0, timestamp: new Date().toISOString() };
+		const answers = await Promise.all([
+			sendLater[0]({ ...base, type: "response", msg_id: sent.details.msg_id, response: "late" }),
+			sendLater[1]({ ...base, type: "prompt", msg_id: "M-late", prompt: "late question" }),
+			sendLater[2]({ ...base, type: "ping", msg_id: "ping-late" }),
+		]);
+		assert.equal(answers[0]?.type, "ack");
+		assert.match(answers[1]?.error, /receiver has left coms/);
+		assert.equal(answers[2]?.type, "pong");
+
+		// A peer answering the dead session fails on its own side.
+		await assert.rejects(b.tool("coms_reply", { msg_id: sent.details.msg_id, response: "late" }), /no longer reachable/);
+		await new Promise((r) => setTimeout(r, 250)); // let the in-flight ping time out
+		assert.deepEqual(uncaught, []);
+	} finally {
+		hung?.close();
+		process.off("uncaughtException", onError);
+		process.off("unhandledRejection", onError);
 	}
 });

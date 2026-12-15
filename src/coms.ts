@@ -170,6 +170,10 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		started_at: string;
 	} | null = null;
 	let currentCtx: any = null;
+	// Once the session has shut down, pi and ctx throw on any use, and a throw
+	// from a timer or socket callback would take the whole pi process down.
+	// Everything that can run after shutdown checks this first.
+	let disposed = false;
 	let server: net.Server | null = null;
 	let pingTimer: ReturnType<typeof setInterval> | null = null;
 	let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -179,15 +183,40 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// Hops of replies delivered during the current run; cleared when it settles.
 	const replyHops = new Map<string, number>();
 
+	/** Runs a pi or ctx call unless the session has shut down; false if it didn't happen. */
+	function guarded(fn: () => void): boolean {
+		if (disposed) return false;
+		try {
+			fn();
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	function log(event: string, data: Record<string, unknown> = {}): void {
-		try { pi.appendEntry("coms-log", { event, ...data }); } catch { /* best-effort */ }
+		guarded(() => pi.appendEntry("coms-log", { event, ...data }));
+	}
+
+	function modelId(): string {
+		let id = "unknown";
+		guarded(() => { id = currentCtx?.model?.id ?? id; });
+		return id;
+	}
+
+	function contextUsedPct(): number {
+		let pct = 0;
+		guarded(() => { pct = Math.round(currentCtx?.getContextUsage?.()?.percent ?? 0); });
+		return pct;
 	}
 
 	function updateStatus(): void {
-		if (!identity || !currentCtx?.hasUI) return;
-		const unanswered = inbound.size;
-		const suffix = unanswered > 0 ? ` · ${unanswered} unanswered` : "";
-		try { currentCtx.ui.setStatus("coms", `📡 ${identity.name}@${identity.project}${suffix}`); } catch { /* no UI */ }
+		const self = identity;
+		if (!self) return;
+		const unanswered = inbound.size > 0 ? ` · ${inbound.size} unanswered` : "";
+		guarded(() => {
+			if (currentCtx?.hasUI) currentCtx.ui.setStatus("coms", `📡 ${self.name}@${self.project}${unanswered}`);
+		});
 	}
 
 	/**
@@ -210,6 +239,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// ━━ Delivery into this conversation ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 	function deliverInbound(msg: Inbound, prompt: string, senderCwd: string): void {
+		if (disposed) throw new Error("session has shut down");
 		const schema = msg.response_schema
 			? `\n\nYour response must be JSON matching this schema:\n${JSON.stringify(msg.response_schema, null, 2)}`
 			: "";
@@ -225,10 +255,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		);
 	}
 
+	// Reached from socket handlers and timers, so it must never throw.
 	function deliverReply(out: Outbound): void {
 		const r = out.result!;
 		const body = r.error ? `✗ ${r.error}` : stringify(r.response);
-		pi.sendMessage(
+		const queued = guarded(() => pi.sendMessage(
 			{
 				customType: "coms-reply",
 				content: `📬 coms reply from ${out.target_name} to msg_id ${out.msg_id}\n\n${body}`,
@@ -236,7 +267,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				details: { msg_id: out.msg_id, hops: out.hops + 1, error: r.error ?? null },
 			},
 			{ deliverAs: "followUp", triggerTurn: true },
-		);
+		));
+		if (!queued) log("reply_undeliverable_locally", { msg_id: out.msg_id });
 	}
 
 	function settleOutbound(out: Outbound, result: Result): void {
@@ -327,9 +359,9 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		const card: AgentCard = {
 			name: identity?.name ?? "unknown",
 			purpose: identity?.purpose ?? "",
-			model: currentCtx?.model?.id ?? "unknown",
+			model: modelId(),
 			color: identity?.color ?? FALLBACK_PALETTE[0],
-			context_used_pct: Math.round(currentCtx?.getContextUsage?.()?.percent ?? 0),
+			context_used_pct: contextUsedPct(),
 			queue_depth: inbound.size,
 		};
 		answer(socket, { type: "pong", msg_id: env.msg_id, agent_card: card });
@@ -374,13 +406,14 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	}
 
 	function installPoolWidget(): void {
-		if (!tui || !currentCtx?.hasUI) return;
-		try {
+		if (!tui) return;
+		guarded(() => {
+			if (!currentCtx?.hasUI) return;
 			currentCtx.ui.setWidget("coms-pool", (_tui: unknown, theme: any) => ({
 				invalidate() {},
 				render: (width: number) => renderPool(tui, poolRows(), identity, width, theme),
 			}), { placement: "belowEditor" });
-		} catch { /* non-fatal */ }
+		});
 	}
 
 	function heartbeatStale(entry: RegistryEntry): boolean {
@@ -467,7 +500,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			project: identity.project,
 			name: identity.name,
 			purpose: identity.purpose,
-			model: currentCtx?.model?.id ?? "unknown",
+			model: modelId(),
 			color: identity.color,
 			pid: process.pid,
 			endpoint: identity.endpoint,
@@ -475,7 +508,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			started_at: identity.started_at,
 			explicit: identity.explicit,
 			version: 2,
-			context_used_pct: Math.round(currentCtx?.getContextUsage?.()?.percent ?? 0),
+			context_used_pct: contextUsedPct(),
 			queue_depth: inbound.size,
 			heartbeat_at: nowIso(),
 		};
@@ -494,12 +527,12 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	/** The coms tools are only offered to the model while this session is joined. */
 	function setToolsActive(active: boolean): void {
-		try {
+		guarded(() => {
 			const current: string[] = pi.getActiveTools();
 			pi.setActiveTools(active
 				? [...new Set([...current, ...TOOL_NAMES])]
 				: current.filter((t) => !TOOL_NAMES.includes(t)));
-		} catch { /* host without tool control */ }
+		});
 	}
 
 	/** Turns a borrowed name such as "Code Reviewer" into a valid one ("Code-Reviewer"). */
@@ -619,12 +652,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		outbound.clear();
 		replyHops.clear();
 		peerCards.clear();
-		if (currentCtx?.hasUI) {
-			try {
-				currentCtx.ui.setWidget("coms-pool", undefined);
-				currentCtx.ui.setStatus("coms", undefined);
-			} catch { /* no UI */ }
-		}
+		guarded(() => {
+			if (!currentCtx?.hasUI) return;
+			currentCtx.ui.setWidget("coms-pool", undefined);
+			currentCtx.ui.setStatus("coms", undefined);
+		});
 		setToolsActive(false);
 		const unanswered = [...inbound.values()];
 		await Promise.all(unanswered.map((m) => failInbound(m, reason, self)));
@@ -646,9 +678,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	}
 
 	function recordMembership(m: Membership): void {
-		try {
-			pi.appendEntry("coms-membership", { ...m, session_id: currentCtx?.sessionManager?.getSessionId?.() });
-		} catch { /* best-effort */ }
+		guarded(() => pi.appendEntry("coms-membership", { ...m, session_id: currentCtx?.sessionManager?.getSessionId?.() }));
 	}
 
 	// Reads every entry, not just the current branch: membership belongs to
@@ -732,7 +762,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	pi.on("session_shutdown", async () => {
 		joinGeneration++;
-		if (identity) await leave(`${identity.name} shut down before replying`);
+		// leave() tears down synchronously, then waits on the senders of
+		// unanswered messages; pi and ctx must not be touched once it returns.
+		const leaving = identity ? leave(`${identity.name} shut down before replying`) : Promise.resolve();
+		disposed = true;
+		await leaving;
 	});
 
 	// ━━ Tools ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
