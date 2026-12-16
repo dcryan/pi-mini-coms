@@ -4,23 +4,21 @@
 // that id, so a reply can only ever go to the message it answers. Replies the
 // sender is not blocking on are delivered back into its conversation.
 //
-// Channels are named groups inside a project. A post to a channel is a
-// broadcast: every other live member gets it, and nobody owes an answer.
+// Agents are in one or more groups and can message anyone they share a group
+// with. A broadcast goes to every other member of one group; nobody owes an
+// answer.
 
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type ChannelInfo, createRegistry, type RegistryEntry } from "./registry.ts";
+import { createRegistry, type RegistryEntry, sharesGroup } from "./registry.ts";
 import { type PoolRow, renderPool, toolRenderers, type TuiDeps } from "./render.ts";
 import { bindEndpoint, isDeadEndpointError, LINE_CAP_BYTES, makeEndpoint, nowIso, readOneLine, sendEnvelope, ulid } from "./transport.ts";
 
 export interface ComsOptions {
 	comsDir?: string;
-	maxHops?: number;
-	/** Posts reach every member, so a chain of posts fans out; it is cut off much sooner than a chain of messages. */
-	maxPostHops?: number;
 	timeoutMs?: number;
 	pingIntervalMs?: number;
 	pingTimeoutMs?: number;
@@ -30,11 +28,10 @@ export interface ComsOptions {
 }
 
 interface Envelope {
-	type: "prompt" | "response" | "ping" | "post";
+	type: "prompt" | "response" | "ping" | "broadcast";
 	msg_id: string;
 	sender_session: string;
 	sender_endpoint: string;
-	hops: number;
 	timestamp: string;
 }
 
@@ -53,9 +50,9 @@ interface ResponseEnvelope extends Envelope {
 	error?: string | null;
 }
 
-interface PostEnvelope extends Envelope {
-	type: "post";
-	channel: string;
+interface BroadcastEnvelope extends Envelope {
+	type: "broadcast";
+	group: string;
 	sender_name: string;
 	sender_cwd: string;
 	message: string;
@@ -72,10 +69,9 @@ interface AgentCard {
 
 interface JoinOptions {
 	name?: string;
-	project?: string;
+	/** Groups to be in; defaults to the current ones, else "default". */
+	groups?: string[];
 	purpose?: string;
-	/** Channels to be in after joining; defaults to the current ones when the project stays the same. */
-	channels?: string[];
 }
 
 interface Result {
@@ -88,7 +84,6 @@ interface Outbound {
 	msg_id: string;
 	target_name: string;
 	target_session: string;
-	hops: number;
 	created_at: string;
 	promise: Promise<Result>;
 	resolve: (r: Result) => void;
@@ -101,7 +96,6 @@ interface Outbound {
 /** A message this agent received and has not answered yet. */
 interface Inbound {
 	msg_id: string;
-	hops: number;
 	sender_name: string;
 	sender_session: string;
 	sender_endpoint: string;
@@ -157,8 +151,6 @@ function frontmatterFromArgv(argv: string[]): { name?: string; description?: str
 
 export function installComs(pi: any, options: ComsOptions = {}) {
 	const comsDir = options.comsDir ?? process.env.PI_COMS_DIR ?? path.join(os.homedir(), ".pi", "coms");
-	const maxHops = options.maxHops ?? (Number(process.env.PI_COMS_MAX_HOPS) || 8);
-	const maxPostHops = Math.min(maxHops, options.maxPostHops ?? (Number(process.env.PI_COMS_MAX_POST_HOPS) || 3));
 	const timeoutMs = options.timeoutMs ?? (Number(process.env.PI_COMS_TIMEOUT_MS) || 1_800_000);
 	const pingIntervalMs = options.pingIntervalMs ?? (Number(process.env.PI_COMS_PING_INTERVAL_MS) || 10_000);
 	const pingTimeoutMs = options.pingTimeoutMs ?? 2_000;
@@ -170,7 +162,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	pi.registerFlag("coms", { description: "Join coms at startup (also implied by --coms-name)", type: "boolean", default: false });
 	pi.registerFlag("coms-name", { description: "coms agent name; joins coms (default: system prompt frontmatter, then agent-XXXXXX)", type: "string" });
 	pi.registerFlag("coms-purpose", { description: "coms agent purpose shown to peers", type: "string" });
-	pi.registerFlag("coms-project", { description: "coms project; agents only see and message agents in the same project", type: "string" });
+	pi.registerFlag("coms-group", { description: "coms groups, comma-separated; agents see and message only agents they share a group with (default: default)", type: "string" });
+	pi.registerFlag("coms-project", { description: "Old name for --coms-group", type: "string" });
 	pi.registerFlag("coms-color", { description: "coms agent color as #RRGGBB", type: "string" });
 	pi.registerFlag("coms-explicit", { description: "Hide this agent from discovery; peers must address it by exact name", type: "boolean", default: false });
 
@@ -179,13 +172,12 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		name: string;
 		purpose: string;
 		color: string;
-		project: string;
+		/** Groups this agent is in, in the order it joined them; never empty. */
+		groups: string[];
 		explicit: boolean;
 		cwd: string;
 		endpoint: string;
 		started_at: string;
-		/** Channels this agent is in, in the order it joined them. */
-		channels: string[];
 	} | null = null;
 	let currentCtx: any = null;
 	// Once the session has shut down, pi and ctx throw on any use, and a throw
@@ -199,9 +191,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	const peerCards = new Map<string, AgentCard & { staleCount: number }>();
 	const outbound = new Map<string, Outbound>();
 	const inbound = new Map<string, Inbound>();
-	// Hops of the replies and posts delivered during the current run, by
-	// msg_id; cleared when the run settles.
-	const chainedHops = new Map<string, number>();
 
 	/** Runs a pi or ctx call unless the session has shut down; false if it didn't happen. */
 	function guarded(fn: () => void): boolean {
@@ -230,36 +219,20 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		return pct;
 	}
 
-	function channelTags(channels: string[]): string {
-		return channels.map((c) => `#${c}`).join(" ");
-	}
-
 	function updateStatus(): void {
 		const self = identity;
 		if (!self) return;
-		const channels = self.channels.length > 0 ? ` · ${channelTags(self.channels)}` : "";
 		const unanswered = inbound.size > 0 ? ` · ${inbound.size} unanswered` : "";
 		guarded(() => {
-			if (currentCtx?.hasUI) currentCtx.ui.setStatus("coms", `📡 ${self.name}@${self.project}${channels}${unanswered}`);
+			if (currentCtx?.hasUI) currentCtx.ui.setStatus("coms", `📡 ${self.name} · ${self.groups.join(", ")}${unanswered}`);
 		});
 	}
 
-	/**
-	 * Hop count for a message sent now. A send made while handling a message
-	 * continues that message's chain; replies count as a hop, so two agents
-	 * bouncing messages back and forth also hit the limit. Posts chain the
-	 * same way, so agents answering each other's posts hit it too.
-	 */
-	function chainHops(onBehalfOf?: string): number {
-		if (onBehalfOf) {
-			const parent = inbound.get(onBehalfOf)?.hops ?? chainedHops.get(onBehalfOf);
-			if (parent !== undefined) return parent + 1;
-		}
-		const active = [
-			...[...inbound.values()].filter((i) => i.delivered).map((i) => i.hops),
-			...chainedHops.values(),
-		];
-		return active.length === 0 ? 0 : Math.max(...active) + 1;
+	/** Live agents that share a group with this one, itself left out. */
+	function peers(): RegistryEntry[] {
+		const self = identity;
+		if (!self) return [];
+		return registry.live().filter((e) => e.session_id !== self.session_id && sharesGroup(e, self));
 	}
 
 	// ━━ Delivery into this conversation ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -290,23 +263,22 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				customType: "coms-reply",
 				content: `📬 coms reply from ${out.target_name} to msg_id ${out.msg_id}\n\n${body}`,
 				display: true,
-				details: { msg_id: out.msg_id, hops: out.hops + 1, error: r.error ?? null },
+				details: { msg_id: out.msg_id, error: r.error ?? null },
 			},
 			{ deliverAs: "followUp", triggerTurn: true },
 		));
 		if (!queued) log("reply_undeliverable_locally", { msg_id: out.msg_id });
 	}
 
-	/** Queues a channel post into this conversation; false if pi would not take it. */
-	function deliverPost(env: PostEnvelope): boolean {
+	/** Queues a broadcast into this conversation; false if pi would not take it. */
+	function deliverBroadcast(env: BroadcastEnvelope): boolean {
 		return guarded(() => pi.sendMessage(
 			{
-				customType: "coms-post",
-				content: `📢 #${env.channel} · ${env.sender_name}: ${env.message}\n\n`
-					+ `No reply is required. If you have something #${env.channel} needs, answer it with `
-					+ `coms_post(channel: "${env.channel}", on_behalf_of: "${env.msg_id}"), or ${env.sender_name} privately with coms_send.`,
+				customType: "coms-broadcast",
+				content: `📢 ${env.group} · ${env.sender_name}: ${env.message}\n\n`
+					+ `No reply is required. To answer, message ${env.sender_name} with coms_send or the group with coms_broadcast.`,
 				display: true,
-				details: { msg_id: env.msg_id, channel: env.channel, sender: env.sender_name, sender_cwd: env.sender_cwd, hops: env.hops },
+				details: { msg_id: env.msg_id, group: env.group, sender: env.sender_name, sender_cwd: env.sender_cwd },
 			},
 			{ deliverAs: "followUp", triggerTurn: true },
 		));
@@ -328,7 +300,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			sender_session: self.session_id,
 			sender_endpoint: self.endpoint,
 			sender_name: self.name,
-			hops: msg.hops,
 			timestamp: nowIso(),
 			response,
 			error,
@@ -338,8 +309,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	/** Tells the sender this message will not be answered, then forgets it. */
 	async function failInbound(msg: Inbound, error: string, self = identity!): Promise<void> {
-		// Still part of this run's chain, so a send or post made afterwards continues its count
-		chainedHops.set(msg.msg_id, msg.hops);
 		inbound.delete(msg.msg_id);
 		updateStatus();
 		try {
@@ -358,16 +327,12 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 
 	function handlePrompt(socket: net.Socket, env: PromptEnvelope): void {
 		if (!identity) return answer(socket, { type: "nack", msg_id: env.msg_id, error: "receiver has left coms" });
-		if (typeof env.hops !== "number" || env.hops >= maxHops) {
-			return answer(socket, { type: "nack", msg_id: env.msg_id, error: `hop limit reached (${env.hops} >= ${maxHops})` });
-		}
 		if (typeof env.prompt !== "string" || typeof env.sender_name !== "string") {
 			return answer(socket, { type: "nack", msg_id: env.msg_id, error: "malformed prompt" });
 		}
 		if (inbound.has(env.msg_id)) return answer(socket, { type: "ack", msg_id: env.msg_id });
 		const msg: Inbound = {
 			msg_id: env.msg_id,
-			hops: env.hops,
 			sender_name: env.sender_name,
 			sender_session: env.sender_session,
 			sender_endpoint: env.sender_endpoint,
@@ -384,7 +349,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		}
 		answer(socket, { type: "ack", msg_id: env.msg_id });
 		updateStatus();
-		log("inbound_prompt", { msg_id: env.msg_id, sender: env.sender_name, hops: env.hops });
+		log("inbound_prompt", { msg_id: env.msg_id, sender: env.sender_name });
 	}
 
 	function handleResponse(socket: net.Socket, env: ResponseEnvelope): void {
@@ -398,17 +363,16 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		log("outbound_settled", { msg_id: env.msg_id, error: env.error ?? null });
 	}
 
-	function handlePost(socket: net.Socket, env: PostEnvelope): void {
+	function handleBroadcast(socket: net.Socket, env: BroadcastEnvelope): void {
 		const refuse = (error: string) => answer(socket, { type: "nack", msg_id: env.msg_id, error });
 		if (!identity) return refuse("receiver has left coms");
-		if (typeof env.hops !== "number" || env.hops >= maxPostHops) return refuse(`post hop limit reached (${env.hops} >= ${maxPostHops})`);
-		if (typeof env.channel !== "string" || typeof env.message !== "string" || typeof env.sender_name !== "string") {
-			return refuse("malformed post");
+		if (typeof env.group !== "string" || typeof env.message !== "string" || typeof env.sender_name !== "string") {
+			return refuse("malformed broadcast");
 		}
-		if (!identity.channels.includes(env.channel)) return refuse(`${identity.name} is not in #${env.channel}`);
-		if (!deliverPost(env)) return refuse("receiver could not queue the post");
+		if (!identity.groups.includes(env.group)) return refuse(`${identity.name} is not in ${env.group}`);
+		if (!deliverBroadcast(env)) return refuse("receiver could not queue the broadcast");
 		answer(socket, { type: "ack", msg_id: env.msg_id });
-		log("inbound_post", { msg_id: env.msg_id, channel: env.channel, sender: env.sender_name, hops: env.hops });
+		log("inbound_broadcast", { msg_id: env.msg_id, group: env.group, sender: env.sender_name });
 	}
 
 	function handlePing(socket: net.Socket, env: Envelope): void {
@@ -438,7 +402,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			if (parsed.type === "prompt") handlePrompt(socket, parsed);
 			else if (parsed.type === "response") handleResponse(socket, parsed);
 			else if (parsed.type === "ping") handlePing(socket, parsed);
-			else if (parsed.type === "post") handlePost(socket, parsed);
+			else if (parsed.type === "broadcast") handleBroadcast(socket, parsed);
 			else answer(socket, { type: "nack", msg_id: parsed.msg_id, error: "unknown type" });
 		} catch {
 			answer(socket, { type: "nack", msg_id: parsed.msg_id, error: "internal error" });
@@ -455,8 +419,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			rows.push({ ...card, pct: card.context_used_pct, pending: false, stale: card.staleCount >= 3 });
 		}
 		const seen = new Set(rows.map((r) => r.name));
-		for (const entry of registry.read(identity.project)) {
-			if (entry.session_id === identity.session_id || entry.explicit || peerCards.has(entry.session_id) || seen.has(entry.name)) continue;
+		for (const entry of registry.read()) {
+			if (entry.session_id === identity.session_id || !sharesGroup(entry, identity) || entry.explicit || peerCards.has(entry.session_id) || seen.has(entry.name)) continue;
 			rows.push({ name: entry.name, model: entry.model, color: entry.color, purpose: entry.purpose, pct: null, pending: true, stale: false });
 		}
 		return rows;
@@ -492,7 +456,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				msg_id: ulid(),
 				sender_session: identity.session_id,
 				sender_endpoint: identity.endpoint,
-				hops: 0,
 				timestamp: nowIso(),
 			}, pingTimeoutMs);
 			return { card: pong?.type === "pong" ? pong.agent_card : null, gone: false };
@@ -518,18 +481,19 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	async function refreshPool(): Promise<void> {
 		const self = identity;
 		if (!self) return;
-		const peers = registry.live(self.project).filter((e) => e.session_id !== self.session_id);
-		const pings = await Promise.all(peers.map((p) => pingPeer(p)));
+		const others = peers();
+		const pings = await Promise.all(others.map((p) => pingPeer(p)));
 		// A leave or rejoin while pinging makes these results stale.
 		if (identity !== self) return;
 		const cards = pings.map((p) => p.card);
-		// Read again rather than reuse `peers`: a peer that joined during the
-		// pings may already have been sent a message.
-		const liveSessions = new Set(registry.live(self.project).map((e) => e.session_id));
+		// Read again rather than reuse `others`: a peer that joined during the
+		// pings may already have been sent a message. Every live agent counts,
+		// so a peer that left a shared group still gets to answer.
+		const liveSessions = new Set(registry.live().map((e) => e.session_id));
 		failOrphanedOutbound(liveSessions);
 		let changed = false;
 		const seen = new Set<string>();
-		peers.forEach((peer, i) => {
+		others.forEach((peer, i) => {
 			const card = cards[i];
 			if (!card || peer.explicit) return;
 			seen.add(peer.session_id);
@@ -540,11 +504,13 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				changed = true;
 			}
 		});
-		// A peer whose registry entry is gone is dead. One that is still
-		// registered but not answering is shown as stale for a while first.
+		// A peer whose registry entry is gone is dead, and one no longer in a
+		// shared group is out of view. One that is still registered but not
+		// answering is shown as stale for a while first.
+		const inView = new Set(others.map((e) => e.session_id));
 		for (const [sid, card] of peerCards) {
 			if (seen.has(sid)) continue;
-			if (!liveSessions.has(sid) || ++card.staleCount > 6) peerCards.delete(sid);
+			if (!liveSessions.has(sid) || !inView.has(sid) || ++card.staleCount > 6) peerCards.delete(sid);
 			changed = true;
 		}
 		if (changed) installPoolWidget();
@@ -554,7 +520,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		if (!identity) return;
 		const entry: RegistryEntry = {
 			session_id: identity.session_id,
-			project: identity.project,
 			name: identity.name,
 			purpose: identity.purpose,
 			model: modelId(),
@@ -564,20 +529,20 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			cwd: identity.cwd,
 			started_at: identity.started_at,
 			explicit: identity.explicit,
-			version: 2,
+			version: 3,
+			groups: identity.groups,
 			context_used_pct: contextUsedPct(),
 			queue_depth: inbound.size,
 			heartbeat_at: nowIso(),
-			channels: identity.channels,
 		};
-		registry.write(entry, identity.project);
+		registry.write(entry);
 	}
 
 	// ━━ Lifecycle ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 	const TOOL_NAMES = [
 		"coms_list", "coms_send", "coms_reply", "coms_await",
-		"coms_channels", "coms_channel_create", "coms_channel_join", "coms_channel_leave", "coms_post",
+		"coms_groups", "coms_group_join", "coms_group_leave", "coms_broadcast",
 	];
 	const VALID_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
@@ -594,6 +559,22 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				? [...new Set([...current, ...TOOL_NAMES])]
 				: current.filter((t) => !TOOL_NAMES.includes(t)));
 		});
+	}
+
+	/** A valid group name, lowercased: a case-insensitive file system can't tell Build from build. */
+	function groupName(name: unknown): string {
+		const plain = typeof name === "string" ? name.trim() : name;
+		if (typeof plain !== "string" || !VALID_ID.test(plain)) {
+			throw new Error(`group "${name}" may only use letters, numbers, - and _ (max 32)`);
+		}
+		return plain.toLowerCase();
+	}
+
+	/** Groups from a comma-separated flag or a list; undefined when none are given. */
+	function groupList(value: unknown): string[] | undefined {
+		const items = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+		const names = items.map((g) => String(g).trim()).filter(Boolean);
+		return names.length > 0 ? [...new Set(names.map(groupName))] : undefined;
 	}
 
 	/** Turns a borrowed name such as "Code Reviewer" into a valid one ("Code-Reviewer"). */
@@ -635,23 +616,17 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		const generation = ++joinGeneration;
 		const fm = frontmatterFromArgv(process.argv);
 		const session_id = ulid();
-		const project = opts.project ?? identity?.project ?? "default";
+		const groups = groupList(opts.groups) ?? identity?.groups ?? ["default"];
 		const purpose = opts.purpose ?? identity?.purpose ?? fm.description ?? "";
 		const typedName = opts.name;
-		if (!VALID_ID.test(project)) throw new Error(`project "${project}" may only use letters, numbers, - and _ (max 32)`);
 		if (typedName !== undefined && !VALID_ID.test(typedName)) {
 			throw new Error(`name "${typedName}" may only use letters, numbers, - and _ (max 32)`);
 		}
 		const desired = typedName ?? identity?.name ?? tidyName(fm.name) ?? `agent-${session_id.slice(-6).toLowerCase()}`;
-		// A rename keeps the channels; channels never cross projects.
-		const wanted = opts.channels ?? (identity?.project === project ? identity.channels : []);
 		if (identity) await leave(`${identity.name} left coms before replying`);
 		if (generation !== joinGeneration) throw new Superseded();
 
-		const name = registry.uniqueName(project, desired);
-		// A channel recorded in the session may have been removed since.
-		const channels = [...new Set(wanted.filter((c) => typeof c === "string" && VALID_ID.test(c)).map((c) => c.toLowerCase()))]
-			.filter((c) => registry.readChannel(project, c) !== null);
+		const name = registry.uniqueName(desired);
 		const endpoint = makeEndpoint(comsDir, session_id);
 		fs.mkdirSync(comsDir, { recursive: true, mode: 0o700 });
 		fs.chmodSync(comsDir, 0o700);
@@ -668,12 +643,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			name,
 			purpose,
 			color: [flag("coms-color"), fm.color].find(isValidHex) ?? fallbackColor(session_id),
-			project,
+			groups,
 			explicit: pi.getFlag("coms-explicit") === true,
 			cwd: ctx.cwd ?? process.cwd(),
 			endpoint,
 			started_at: nowIso(),
-			channels,
 		};
 		requestedName = desired;
 		try {
@@ -685,8 +659,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			throw err;
 		}
 		recordJoined();
-		if (name !== desired) log("name_collision", { desired, assigned: name, project });
-		log("join", { session_id, name, project });
+		if (name !== desired) log("name_collision", { desired, assigned: name });
+		log("join", { session_id, name, groups });
 
 		setToolsActive(true);
 		updateStatus();
@@ -724,7 +698,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			}
 		}
 		outbound.clear();
-		chainedHops.clear();
 		peerCards.clear();
 		guarded(() => {
 			if (!currentCtx?.hasUI) return;
@@ -742,9 +715,10 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// record carries the session id it was written in, so a fork (/fork,
 	// /clone, pi --fork), which copies the records but gets a new id, starts
 	// out too.
-	// Records written before channels existed have no `channels`.
+	// Records written before groups existed have a `project` instead, which
+	// becomes the only group.
 	type Membership = { session_id?: string } & (
-		| ({ joined: true; channels?: string[] } & Required<Omit<JoinOptions, "channels">>)
+		| { joined: true; name: string; purpose: string; groups?: string[]; project?: string }
 		| { joined: false }
 	);
 
@@ -764,9 +738,8 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		recordMembership({
 			joined: true,
 			name: requestedName,
-			project: identity.project,
 			purpose: identity.purpose,
-			channels: [...identity.channels],
+			groups: [...identity.groups],
 		});
 	}
 
@@ -790,18 +763,15 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		currentCtx = ctx;
 		if (identity) return;
 		const reason = event?.reason ?? "startup";
-		let opts: JoinOptions | undefined;
-		if (reason === "startup" && (pi.getFlag("coms") === true || flag("coms-name"))) {
-			opts = { name: flag("coms-name"), project: flag("coms-project"), purpose: flag("coms-purpose") };
-			// pi -c with flags: no flag sets channels, so the conversation's carry over within the same project
-			const last = lastMembership(ctx);
-			if (last?.joined && (opts.project ?? "default") === last.project) opts.channels = last.channels ?? [];
-		} else {
-			const last = lastMembership(ctx);
-			if (last?.joined) opts = { name: last.name, project: last.project, purpose: last.purpose, channels: last.channels ?? [] };
-		}
-		if (!opts) return;
+		const last = lastMembership(ctx);
+		const recorded = last?.joined ? (last.groups ?? (last.project ? [last.project] : undefined)) : undefined;
+		const fromFlags = reason === "startup" && (pi.getFlag("coms") === true || !!flag("coms-name"));
+		if (!fromFlags && !last?.joined) return;
 		try {
+			// pi -c with flags: a flag wins, else the conversation's groups carry over
+			const opts: JoinOptions = fromFlags
+				? { name: flag("coms-name"), purpose: flag("coms-purpose"), groups: groupList(flag("coms-group") ?? flag("coms-project")) ?? groupList(recorded) }
+				: { name: (last as any).name, purpose: (last as any).purpose, groups: groupList(recorded) };
 			await join(ctx, opts);
 		} catch (err: any) {
 			if (err instanceof Superseded) return;
@@ -817,8 +787,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		if (m.customType === "coms-inbound") {
 			const msg = inbound.get(m.details?.msg_id);
 			if (msg) msg.delivered = true;
-		} else if ((m.customType === "coms-reply" || m.customType === "coms-post") && typeof m.details?.hops === "number") {
-			chainedHops.set(m.details.msg_id, m.details.hops);
 		}
 	});
 
@@ -844,7 +812,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	// A run that ignored its reminder fails the message so the sender is not
 	// left waiting. An aborted run leaves messages pending for the next run.
 	pi.on("agent_settled", async (event: any) => {
-		chainedHops.clear();
 		for (const m of [...inbound.values()]) {
 			if (!m.delivered || !m.reminded) continue;
 			if (event?.aborted) m.reminded = false;
@@ -875,7 +842,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		name: "coms_list",
 		defaultActive: false,
 		label: "Coms List",
-		description: "List the agents in your coms project, with their purpose, model and context usage.",
+		description: "List the agents you share a coms group with, with their groups, purpose, model and context usage.",
 		promptSnippet: "List peer pi agents you can message with coms_send",
 		parameters: {
 			type: "object",
@@ -885,13 +852,12 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		},
 		async execute(_id: string, params: any) {
 			const self = requireIdentity();
-			const project = self.project;
-			const entries = registry.live(project)
-				.filter((e) => e.session_id !== self.session_id && (params.include_explicit || !e.explicit));
+			const entries = peers().filter((e) => params.include_explicit || !e.explicit);
 			const cards = (await Promise.all(entries.map((e) => pingPeer(e)))).map((p) => p.card);
 			const agents = entries.map((e, i) => ({
 				name: e.name,
 				session_id: e.session_id,
+				groups: e.groups.filter((g) => self.groups.includes(g)),
 				purpose: e.purpose,
 				model: cards[i]?.model ?? e.model,
 				cwd: e.cwd,
@@ -899,11 +865,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				context_used_pct: cards[i]?.context_used_pct ?? null,
 			}));
 			const lines = agents.map((a) =>
-				`${a.alive ? "●" : "✗"} ${a.name} (${a.model}) ${a.context_used_pct ?? "?"}% · ${a.cwd}${a.purpose ? ` — ${a.purpose}` : ""}`
+				`${a.alive ? "●" : "✗"} ${a.name} [${a.groups.join(", ")}] (${a.model}) ${a.context_used_pct ?? "?"}% · ${a.cwd}${a.purpose ? ` — ${a.purpose}` : ""}`
 			);
 			return {
-				content: text(agents.length === 0 ? "No peer agents found." : `${agents.length} peer(s):\n${lines.join("\n")}`),
-				details: { agents, project },
+				content: text(agents.length === 0 ? `No peer agents in ${self.groups.join(", ")}.` : `${agents.length} peer(s):\n${lines.join("\n")}`),
+				details: { agents, groups: self.groups },
 			};
 		},
 		...renderers?.coms_list,
@@ -919,25 +885,23 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		promptSnippet: "Send a message to a peer pi agent; its reply arrives as a message",
 		promptGuidelines: [
 			"Replies to coms_send arrive automatically as 'coms reply' messages. Call coms_await only when you cannot continue without the answer.",
-			"When you call coms_send while handling a coms message, set on_behalf_of to that message's msg_id.",
 		],
 		parameters: {
 			type: "object",
 			properties: {
 				target: { type: "string", description: "Peer name from coms_list." },
 				message: { type: "string", description: "The message to send." },
-				on_behalf_of: { type: "string", description: "msg_id of the coms message you are handling, if any." },
 				response_schema: { type: "object", description: "Optional JSON Schema the reply must match." },
 			},
 			required: ["target", "message"],
 		},
 		async execute(_id: string, params: any) {
 			const self = requireIdentity();
-			const target = registry.resolve(params.target, self.project);
-			if (!target) throw new Error(`no live agent named "${params.target}" in project ${self.project}; call coms_list to see peers`);
+			const target = registry.resolve(params.target);
+			if (!target || !sharesGroup(target, self)) {
+				throw new Error(`no live agent named "${params.target}" in your groups (${self.groups.join(", ")}); call coms_list to see peers`);
+			}
 			if (target.session_id === self.session_id) throw new Error("cannot message yourself");
-			const hops = chainHops(params.on_behalf_of);
-			if (hops >= maxHops) throw new Error(`hop limit reached (${hops} >= ${maxHops}); stop relaying and report back instead`);
 
 			const msg_id = ulid();
 			let resolve!: (r: Result) => void;
@@ -945,7 +909,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				msg_id,
 				target_name: target.name,
 				target_session: target.session_id,
-				hops,
 				created_at: nowIso(),
 				promise: new Promise<Result>((r) => { resolve = r; }),
 				resolve: (r) => resolve(r),
@@ -961,7 +924,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				sender_endpoint: self.endpoint,
 				sender_name: self.name,
 				sender_cwd: self.cwd,
-				hops,
 				timestamp: nowIso(),
 				prompt: params.message,
 				response_schema: params.response_schema ?? null,
@@ -978,10 +940,10 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			}
 			out.timer = setTimeout(() => settleOutbound(out, { error: `no reply from ${target.name} within ${Math.round(timeoutMs / 1000)}s` }), timeoutMs);
 			out.timer.unref?.();
-			log("outbound_prompt", { msg_id, target: target.name, hops });
+			log("outbound_prompt", { msg_id, target: target.name });
 			return {
 				content: text(`Sent to ${target.name} (msg_id ${msg_id}). The reply will arrive as a 'coms reply' message.`),
-				details: { msg_id, target: target.name, target_session: target.session_id, hops },
+				details: { msg_id, target: target.name, target_session: target.session_id },
 			};
 		},
 		...renderers?.coms_send,
@@ -1017,8 +979,6 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 					throw new Error("this message asked for JSON; send the response as valid JSON text");
 				}
 			}
-			// Still part of this run's chain, so a send or post made after replying continues its count
-			chainedHops.set(msg.msg_id, msg.hops);
 			inbound.delete(msg.msg_id);
 			updateStatus();
 			try {
@@ -1079,204 +1039,149 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		...renderers?.coms_await,
 	});
 
-	// ━━ Channels ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-	/** A valid channel name, lowercased: file names can't be trusted to tell Build from build (macOS can't). */
-	function checkChannelName(name: unknown): string {
-		const plain = typeof name === "string" ? name.replace(/^#/, "") : name;
-		if (typeof plain !== "string" || !VALID_ID.test(plain)) {
-			throw new Error(`channel name "${name}" may only use letters, numbers, - and _ (max 32)`);
-		}
-		return plain.toLowerCase();
-	}
+	// ━━ Groups ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 	/** Membership is part of the registry entry and the session record, so both are rewritten. */
-	function setChannels(channels: string[]): void {
+	function setGroups(groups: string[]): void {
 		const self = identity!;
-		const previous = self.channels;
-		self.channels = channels;
+		const previous = self.groups;
+		self.groups = groups;
 		try {
 			writeRegistryEntry();
 		} catch (err) {
-			self.channels = previous;
+			self.groups = previous;
 			throw err;
 		}
 		recordJoined();
 		updateStatus();
 		installPoolWidget();
+		void refreshPool().catch(() => {});
 	}
 
-	function createChannel(given: string, purpose = ""): ChannelInfo {
+	/** Joins a group, which exists once anyone is in it; false if already a member. */
+	function joinGroup(given: string): boolean {
 		const self = requireIdentity();
-		const name = checkChannelName(given);
-		const info: ChannelInfo = { name, purpose, created_by: self.name, created_at: nowIso() };
-		if (!registry.createChannel(self.project, info)) {
-			throw new Error(`#${name} already exists in project ${self.project}; join it with coms_channel_join`);
-		}
-		log("channel_created", { channel: name });
-		joinChannel(name);
-		return info;
-	}
-
-	/** Joins an existing channel; false if already a member. */
-	function joinChannel(given: string): boolean {
-		const self = requireIdentity();
-		const name = checkChannelName(given);
-		if (!registry.readChannel(self.project, name)) {
-			throw new Error(`no channel #${name} in project ${self.project}; coms_channels lists them, coms_channel_create makes one`);
-		}
-		if (self.channels.includes(name)) return false;
-		setChannels([...self.channels, name]);
-		log("channel_joined", { channel: name });
+		const group = groupName(given);
+		if (self.groups.includes(group)) return false;
+		setGroups([...self.groups, group]);
+		log("group_joined", { group });
 		return true;
 	}
 
-	function leaveChannel(given: string): void {
+	function leaveGroup(given: string): void {
 		const self = requireIdentity();
-		const name = checkChannelName(given);
-		if (!self.channels.includes(name)) throw new Error(`you are not in #${name}`);
-		setChannels(self.channels.filter((c) => c !== name));
-		log("channel_left", { channel: name });
+		const group = groupName(given);
+		if (!self.groups.includes(group)) throw new Error(`you are not in ${group}`);
+		if (self.groups.length === 1) throw new Error(`${group} is your only group; join another first, or leave coms with /coms leave`);
+		setGroups(self.groups.filter((g) => g !== group));
+		log("group_left", { group });
 	}
 
-	/** Channels in the project with their live members, read fresh. */
-	function listChannels() {
+	/** Every group with a live member, with its members, read fresh. */
+	function listGroups() {
 		const self = requireIdentity();
-		const entries = registry.live(self.project);
-		return registry.listChannels(self.project).map((c) => ({
-			...c,
-			members: entries.filter((e) => e.channels?.includes(c.name)).map((e) => e.name).sort(),
-			joined: self.channels.includes(c.name),
-		}));
+		const members = new Map<string, string[]>();
+		for (const e of registry.live()) {
+			if (e.explicit && e.session_id !== self.session_id) continue;
+			for (const g of e.groups) members.set(g, [...(members.get(g) ?? []), e.name]);
+		}
+		return [...members].sort(([a], [b]) => a.localeCompare(b))
+			.map(([name, names]) => ({ name, members: names.sort(), joined: self.groups.includes(name) }));
 	}
 
-	function formatChannels(channels: ReturnType<typeof listChannels>): string {
-		if (channels.length === 0) return "No channels in this project. coms_channel_create makes one.";
-		return channels.map((c) =>
-			`${c.joined ? "●" : "○"} #${c.name}${c.purpose ? ` — ${c.purpose}` : ""} (created by ${c.created_by}) · `
-				+ (c.members.length > 0 ? `members: ${c.members.join(", ")}` : "empty")
-		).join("\n");
+	function formatGroups(groups: ReturnType<typeof listGroups>): string {
+		return groups.map((g) => `${g.joined ? "●" : "○"} ${g.name} · ${g.members.join(", ")}`).join("\n");
 	}
 
 	pi.registerTool({
-		name: "coms_channels",
+		name: "coms_groups",
 		defaultActive: false,
-		label: "Coms Channels",
-		description: "List the channels in your coms project with their purpose, creator and live members. ● marks the ones you are in.",
-		promptSnippet: "List coms channels you can join or post to",
+		label: "Coms Groups",
+		description: "List the coms groups on this machine with their live members. ● marks the ones you are in.",
+		promptSnippet: "List coms groups you can join or broadcast to",
 		parameters: { type: "object", properties: {} },
 		async execute() {
-			const channels = listChannels();
-			return { content: text(formatChannels(channels)), details: { channels } };
+			const groups = listGroups();
+			return { content: text(formatGroups(groups)), details: { groups } };
 		},
-		...renderers?.coms_channels,
+		...renderers?.coms_groups,
 	});
 
 	pi.registerTool({
-		name: "coms_channel_create",
+		name: "coms_group_join",
 		defaultActive: false,
-		label: "Coms Channel Create",
-		description: "Create a named channel in your coms project and join it. Names use letters, numbers, - and _ (max 32).",
-		promptSnippet: "Create a named coms channel and join it",
+		label: "Coms Group Join",
+		description: "Join a coms group, creating it if nobody is in it yet. You can then message its members and broadcast to it. Names use letters, numbers, - and _ (max 32).",
+		promptSnippet: "Join or create a coms group",
 		parameters: {
 			type: "object",
-			properties: {
-				name: { type: "string", description: "Channel name, e.g. build or review." },
-				purpose: { type: "string", description: "What the channel is for, shown in coms_channels." },
-			},
+			properties: { name: { type: "string", description: "Group name, e.g. biowai-build." } },
 			required: ["name"],
 		},
 		async execute(_id: string, params: any) {
-			const info = createChannel(params.name, params.purpose ?? "");
-			return { content: text(`Created and joined #${info.name}.`), details: { channel: info.name } };
+			const joined = joinGroup(params.name);
+			const group = groupName(params.name);
+			return { content: text(joined ? `Joined ${group}.` : `Already in ${group}.`), details: { group } };
 		},
-		...renderers?.coms_channel,
+		...renderers?.coms_group,
 	});
 
 	pi.registerTool({
-		name: "coms_channel_join",
+		name: "coms_group_leave",
 		defaultActive: false,
-		label: "Coms Channel Join",
-		description: "Join an existing coms channel so you receive its posts and can post to it.",
-		promptSnippet: "Join a coms channel",
+		label: "Coms Group Leave",
+		description: "Leave a coms group. You stop receiving its broadcasts, and its members can no longer message you unless you share another group.",
 		parameters: {
 			type: "object",
-			properties: { name: { type: "string", description: "Channel name from coms_channels." } },
+			properties: { name: { type: "string", description: "Group name." } },
 			required: ["name"],
 		},
 		async execute(_id: string, params: any) {
-			const joined = joinChannel(params.name);
-			const name = checkChannelName(params.name);
-			return { content: text(joined ? `Joined #${name}.` : `Already in #${name}.`), details: { channel: name } };
+			leaveGroup(params.name);
+			const group = groupName(params.name);
+			return { content: text(`Left ${group}.`), details: { group } };
 		},
-		...renderers?.coms_channel,
+		...renderers?.coms_group,
 	});
 
 	pi.registerTool({
-		name: "coms_channel_leave",
+		name: "coms_broadcast",
 		defaultActive: false,
-		label: "Coms Channel Leave",
-		description: "Leave a coms channel. You stop receiving its posts.",
-		parameters: {
-			type: "object",
-			properties: { name: { type: "string", description: "Channel name." } },
-			required: ["name"],
-		},
-		async execute(_id: string, params: any) {
-			leaveChannel(params.name);
-			const name = checkChannelName(params.name);
-			return { content: text(`Left #${name}.`), details: { channel: name } };
-		},
-		...renderers?.coms_channel,
-	});
-
-	pi.registerTool({
-		name: "coms_post",
-		defaultActive: false,
-		label: "Coms Post",
-		description:
-			"Post a message to every other member of a coms channel you are in. "
-			+ "Posts are broadcasts: no reply is expected and none comes back.",
-		promptSnippet: "Broadcast a message to a coms channel",
+		label: "Coms Broadcast",
+		description: "Send a message to every other member of a coms group you are in. No reply is expected.",
+		promptSnippet: "Broadcast a message to a coms group",
 		promptGuidelines: [
-			"Don't answer every coms post. Use coms_post only when you have something the channel needs; a post needs no acknowledgement.",
-			"When you post while handling a coms post or message, set on_behalf_of to its msg_id.",
+			"A coms broadcast needs no acknowledgement. Answer one only when you have something to add.",
 		],
 		parameters: {
 			type: "object",
 			properties: {
-				channel: { type: "string", description: "Channel name, without #." },
-				message: { type: "string", description: "The message to post." },
-				on_behalf_of: { type: "string", description: "msg_id of the coms post or message you are handling, if any." },
+				group: { type: "string", description: "Group name; may be left out when you are in only one group." },
+				message: { type: "string", description: "The message to broadcast." },
 			},
-			required: ["channel", "message"],
+			required: ["message"],
 		},
 		async execute(_id: string, params: any) {
 			const self = requireIdentity();
-			const channel = checkChannelName(String(params.channel ?? ""));
-			if (!self.channels.includes(channel)) {
-				throw new Error(`you are not in #${channel}; join it with coms_channel_join first`);
+			if (params.group === undefined && self.groups.length > 1) {
+				throw new Error(`you are in several groups (${self.groups.join(", ")}); say which with group`);
 			}
-			const hops = chainHops(params.on_behalf_of);
-			if (hops >= maxPostHops) {
-				throw new Error(`post hop limit reached (${hops} >= ${maxPostHops}): posts made in answer to posts stop here so a channel can't set itself off; report back, or message one agent with coms_send`);
-			}
+			const group = params.group === undefined ? self.groups[0] : groupName(params.group);
+			if (!self.groups.includes(group)) throw new Error(`you are not in ${group}; join it with coms_group_join first`);
 
 			const msg_id = ulid();
-			const env: PostEnvelope = {
-				type: "post",
+			const env: BroadcastEnvelope = {
+				type: "broadcast",
 				msg_id,
 				sender_session: self.session_id,
 				sender_endpoint: self.endpoint,
 				sender_name: self.name,
 				sender_cwd: self.cwd,
-				hops,
 				timestamp: nowIso(),
-				channel,
+				group,
 				message: params.message,
 			};
-			const members = registry.live(self.project)
-				.filter((e) => e.session_id !== self.session_id && e.channels?.includes(channel));
+			const members = registry.live().filter((e) => e.session_id !== self.session_id && e.groups.includes(group));
 			const outcomes = await Promise.all(members.map(async (m) => {
 				try {
 					await sendEnvelope(m.endpoint, env);
@@ -1291,14 +1196,14 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			}));
 			const delivered = outcomes.filter((o) => !o.error).map((o) => o.name);
 			const failed = outcomes.filter((o) => o.error).map((o) => ({ name: o.name, error: o.error! }));
-			log("outbound_post", { msg_id, channel, hops, delivered: delivered.length, failed: failed.length });
+			log("outbound_broadcast", { msg_id, group, delivered: delivered.length, failed: failed.length });
 			const missed = failed.length > 0 ? ` Not reached: ${failed.map((f) => `${f.name} (${f.error})`).join(", ")}.` : "";
 			const summary = members.length === 0
-				? `Posted to #${channel}, but no other members are in it.`
-				: `Posted to #${channel}: ${delivered.length} of ${members.length} member(s) got it.${missed}`;
-			return { content: text(summary), details: { msg_id, channel, hops, delivered, failed } };
+				? `Broadcast to ${group}, but nobody else is in it.`
+				: `Broadcast to ${group}: ${delivered.length} of ${members.length} member(s) got it.${missed}`;
+			return { content: text(summary), details: { msg_id, group, delivered, failed } };
 		},
-		...renderers?.coms_post,
+		...renderers?.coms_broadcast,
 	});
 
 	// ━━ Other extensions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1313,10 +1218,10 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 	/** pi-mini-coms:identity {reply(info)}: answered synchronously, null when not joined. */
 	onEvent("pi-mini-coms:identity", (data) => {
 		if (disposed || typeof data?.reply !== "function") return;
-		data.reply(identity ? { name: identity.name, project: identity.project, session_id: identity.session_id } : null);
+		data.reply(identity ? { name: identity.name, groups: [...identity.groups], session_id: identity.session_id } : null);
 	});
 
-	/** pi-mini-coms:join {name?, project?, purpose?, done?(err|null)}: joins as /coms join would. */
+	/** pi-mini-coms:join {name?, groups?, purpose?, done?(err|null)}: joins as /coms join would. */
 	onEvent("pi-mini-coms:join", (data) => {
 		if (disposed) return;
 		const done = (err: Error | null) => {
@@ -1324,9 +1229,16 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			try { data.done(err); } catch { /* the caller's problem */ }
 		};
 		const opts: JoinOptions = {};
-		for (const key of ["name", "project", "purpose"] as const) {
+		for (const key of ["name", "purpose"] as const) {
 			if (typeof data?.[key] === "string") opts[key] = data[key];
 		}
+		let groups: string[] | undefined;
+		try {
+			groups = groupList(data?.groups);
+		} catch (err: any) {
+			return done(err);
+		}
+		if (groups) opts.groups = groups;
 		join(currentCtx ?? {}, opts).then(
 			() => done(null),
 			(err) => done(err instanceof Error ? err : new Error(String(err))),
@@ -1342,10 +1254,11 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		const opts: JoinOptions = {};
 		for (let i = 0; i < tokens.length; i++) {
 			const t = tokens[i];
-			if (t === "--project" || t === "--purpose") {
+			if (t === "--group" || t === "--project" || t === "--purpose") {
 				const value = tokens[++i];
 				if (value === undefined) throw new Error(`${t} needs a value`);
-				opts[t === "--project" ? "project" : "purpose"] = value;
+				if (t === "--purpose") opts.purpose = value;
+				else opts.groups = groupList(value);
 			} else if (t.startsWith("--")) {
 				throw new Error(`unknown option ${t}`);
 			} else if (opts.name === undefined) {
@@ -1357,40 +1270,25 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		return opts;
 	}
 
-	/** /coms channel create|join|leave <name> [--purpose "…"] */
-	function channelCommand(tokens: string[]): string {
+	/** /coms group join|leave <name> */
+	function groupCommand(tokens: string[]): string {
 		const [action, name, ...rest] = tokens;
-		if (!["create", "join", "leave"].includes(action) || name === undefined || name.startsWith("--")) {
-			throw new Error('usage: /coms channel create|join|leave <name> [--purpose "…"]');
+		if (!["join", "leave"].includes(action) || name === undefined || rest.length > 0) {
+			throw new Error("usage: /coms group join|leave <name>");
 		}
-		let purpose: string | undefined;
-		for (let i = 0; i < rest.length; i++) {
-			if (rest[i] === "--purpose" && action === "create") {
-				purpose = rest[++i];
-				if (purpose === undefined) throw new Error("--purpose needs a value");
-			} else {
-				throw new Error(`unexpected "${rest[i]}"; quote a purpose with spaces`);
-			}
-		}
-		const channel = name.replace(/^#/, "");
-		if (action === "create") {
-			createChannel(channel, purpose);
-			return `📡 created and joined #${channel}`;
-		}
-		if (action === "join") return joinChannel(channel) ? `📡 joined #${channel}` : `📡 already in #${channel}`;
-		leaveChannel(channel);
-		return `📡 left #${channel}`;
+		if (action === "join") return joinGroup(name) ? `📡 joined ${groupName(name)}` : `📡 already in ${groupName(name)}`;
+		leaveGroup(name);
+		return `📡 left ${groupName(name)}`;
 	}
 
 	function describe(): string {
-		if (!identity) return "📡 coms is off in this session. Join with /coms join [name] [--project p] [--purpose \"…\"]";
-		const channels = identity.channels.length > 0 ? `channels: ${channelTags(identity.channels)}` : "no channels";
+		if (!identity) return "📡 coms is off in this session. Join with /coms join [name] [--group a,b] [--purpose \"…\"]";
 		const waiting = [...outbound.values()].filter((o) => !o.result).map((o) => `→ waiting on ${o.target_name} (${o.msg_id})`);
 		const unanswered = [...inbound.values()].map((m) => `← unanswered from ${m.sender_name} (${m.msg_id})`);
-		return [`📡 ${identity.name}@${identity.project} · ${peerCards.size} peer(s) · ${channels}`, ...waiting, ...unanswered].join("\n");
+		return [`📡 ${identity.name} · groups: ${identity.groups.join(", ")} · ${peerCards.size} peer(s)`, ...waiting, ...unanswered].join("\n");
 	}
 
-	/** Completes the subcommand, then a channel action, then a channel name. */
+	/** Completes the subcommand, then a group action, then a group name. */
 	function completeArgs(prefix: string): string[] {
 		const words = prefix.trimStart().split(/\s+/);
 		const last = words.at(-1) ?? "";
@@ -1398,20 +1296,18 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 		const offer = (options: string[]) => options
 			.filter((o) => o.startsWith(last) && o !== last)
 			.map((o) => (before ? `${before} ${o}` : o));
-		if (words.length === 1) return offer(["join", "leave", "channels", "channel"]);
-		if (words[0] !== "channel") return [];
-		if (words.length === 2) return offer(["create", "join", "leave"]);
+		if (words.length === 1) return offer(["join", "leave", "groups", "group"]);
+		if (words[0] !== "group") return [];
+		if (words.length === 2) return offer(["join", "leave"]);
 		if (words.length !== 3 || !identity) return [];
-		if (words[1] === "leave") return offer(identity.channels);
-		if (words[1] === "join") {
-			return offer(registry.listChannels(identity.project).map((c) => c.name).filter((c) => !identity!.channels.includes(c)));
-		}
+		if (words[1] === "leave") return offer(identity.groups);
+		if (words[1] === "join") return offer(listGroups().filter((g) => !g.joined).map((g) => g.name));
 		return [];
 	}
 
 	pi.registerCommand("coms", {
-		description: "Show coms status, or join/leave: /coms join [name] [--project p] [--purpose \"…\"] · /coms leave"
-			+ " · /coms channels · /coms channel create|join|leave <name> [--purpose \"…\"]",
+		description: "Show coms status, or join/leave: /coms join [name] [--group a,b] [--purpose \"…\"] · /coms leave"
+			+ " · /coms groups · /coms group join|leave <name>",
 		// An exact match offers nothing, so Enter submits instead of accepting it.
 		getArgumentCompletions: (prefix: string) => {
 			const items = completeArgs(prefix).map((value) => ({ value, label: value.split(" ").at(-1)! }));
@@ -1423,7 +1319,7 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 			try {
 				if (sub === "join") {
 					await join(ctx, parseJoin(rest));
-					say(ctx, `📡 joined coms as ${identity!.name}@${identity!.project}`, "info");
+					say(ctx, `📡 joined coms as ${identity!.name} in ${identity!.groups.join(", ")}`, "info");
 				} else if (sub === "leave") {
 					if (!identity && joinsInFlight === 0) return say(ctx, "coms is already off in this session", "info");
 					// Also cancels a join that is still in progress, which has no identity yet.
@@ -1435,12 +1331,12 @@ export function installComs(pi: any, options: ComsOptions = {}) {
 				} else if (sub === undefined) {
 					if (identity) await refreshPool();
 					say(ctx, describe(), "info");
-				} else if (sub === "channels") {
-					say(ctx, formatChannels(listChannels()), "info");
-				} else if (sub === "channel") {
-					say(ctx, channelCommand(rest), "info");
+				} else if (sub === "groups") {
+					say(ctx, identity ? formatGroups(listGroups()) : describe(), "info");
+				} else if (sub === "group") {
+					say(ctx, groupCommand(rest), "info");
 				} else {
-					say(ctx, `unknown subcommand "${sub}"; use /coms, /coms join, /coms leave, /coms channels or /coms channel`, "warning");
+					say(ctx, `unknown subcommand "${sub}"; use /coms, /coms join, /coms leave, /coms groups or /coms group`, "warning");
 				}
 			} catch (err: any) {
 				// Whatever cancelled the join has already told the user what happened.

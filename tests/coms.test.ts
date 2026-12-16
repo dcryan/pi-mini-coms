@@ -10,8 +10,8 @@ import { createRegistry } from "../src/registry.ts";
 import { sendEnvelope } from "../src/transport.ts";
 
 const ALL_TOOLS = [
-	"coms_await", "coms_channel_create", "coms_channel_join", "coms_channel_leave", "coms_channels",
-	"coms_list", "coms_post", "coms_reply", "coms_send",
+	"coms_await", "coms_broadcast", "coms_group_join", "coms_group_leave", "coms_groups",
+	"coms_list", "coms_reply", "coms_send",
 ];
 
 let comsDir: string;
@@ -62,7 +62,7 @@ async function agent(
 		},
 	};
 	let activeTools = new Set(["read", "bash"]);
-	const flags: Record<string, unknown> = { "coms-project": "test", ...(name ? { "coms-name": name } : {}), ...extraFlags };
+	const flags: Record<string, unknown> = { "coms-group": "test", ...(name ? { "coms-name": name } : {}), ...extraFlags };
 	// Messages pi has queued for the model but not yet emitted.
 	const queued: any[] = [];
 	const transcript: any[] = [];
@@ -282,59 +282,6 @@ test("an aborted run leaves the message pending for the next run", async () => {
 	assert.match(a.queued[0].message.content, /late but here$/);
 });
 
-test("relays continue the hop count of the message being handled", async () => {
-	const a = await agent("alice", { maxHops: 3 });
-	const b = await agent("bob", { maxHops: 3 });
-	const c = await agent("carol", { maxHops: 3 });
-	agents.push(a, b, c);
-
-	const m1 = await a.tool("coms_send", { target: "bob", message: "ask carol" });
-	assert.equal(m1.details.hops, 0);
-	await until(() => b.queued.length === 1);
-	await b.deliver();
-	const m2 = await b.tool("coms_send", { target: "carol", message: "q", on_behalf_of: m1.details.msg_id });
-	assert.equal(m2.details.hops, 1);
-	await until(() => c.queued.length === 1);
-	await c.deliver();
-	const m3 = await c.tool("coms_send", { target: "alice", message: "q", on_behalf_of: m2.details.msg_id });
-	assert.equal(m3.details.hops, 2);
-	await until(() => a.queued.length === 1);
-	await a.deliver();
-	await assert.rejects(
-		a.tool("coms_send", { target: "bob", message: "q", on_behalf_of: m3.details.msg_id }),
-		/hop limit reached/,
-	);
-});
-
-test("back-and-forth replies count towards the hop limit", async () => {
-	const { a, b } = await pair({ maxHops: 4 });
-	let hops = 0;
-	for (let round = 0; ; round++) {
-		assert.ok(round < 10, "hop limit never reached");
-		let sent;
-		try {
-			sent = await a.tool("coms_send", { target: "bob", message: `round ${round}` });
-		} catch (err: any) {
-			assert.match(err.message, /hop limit reached/);
-			break;
-		}
-		hops = sent.details.hops;
-		await until(() => b.queued.length === 1);
-		await b.deliver();
-		await b.tool("coms_reply", { msg_id: sent.details.msg_id, response: "ok" });
-		await until(() => a.queued.length === 1);
-		// The reply starts alice's next run without settling the previous one.
-		await a.deliver();
-		await b.settle();
-	}
-	assert.equal(hops, 2);
-
-	// A run that settles resets the chain; the next user-driven send starts at 0.
-	await a.settled();
-	const fresh = await a.tool("coms_send", { target: "bob", message: "new topic" });
-	assert.equal(fresh.details.hops, 0);
-});
-
 test("replies far larger than 64KB arrive intact", async () => {
 	const { a, b } = await pair();
 	const big = "x".repeat(2_000_000) + "é";
@@ -398,7 +345,7 @@ test("coms_list shows live peers but not the caller", async () => {
 // ━━ Crashes and dead peers ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 function registryFile(name: string) {
-	return path.join(comsDir, "projects", "test", "agents", `${name}.json`);
+	return path.join(comsDir, "agents", `${name}.json`);
 }
 
 function readEntry(name: string) {
@@ -408,8 +355,8 @@ function readEntry(name: string) {
 function writeEntry(fields: Record<string, unknown> & { name: string }) {
 	const now = new Date().toISOString();
 	const entry = {
-		session_id: `S-${fields.name}`, project: "test", purpose: "", model: "m", color: "#ffffff", cwd: "/tmp",
-		pid: process.pid, started_at: now, heartbeat_at: now, explicit: false, version: 2, ...fields,
+		session_id: `S-${fields.name}`, groups: ["test"], purpose: "", model: "m", color: "#ffffff", cwd: "/tmp",
+		pid: process.pid, started_at: now, heartbeat_at: now, explicit: false, version: 3, ...fields,
 	};
 	fs.mkdirSync(path.dirname(registryFile(fields.name)), { recursive: true });
 	fs.writeFileSync(registryFile(fields.name), JSON.stringify(entry));
@@ -526,15 +473,15 @@ test("removing a dead entry leaves a newer agent with the same name alone", () =
 	const old = writeEntry({ name: "bob", session_id: "OLD", endpoint: path.join(sockets, "OLD.sock") });
 	writeEntry({ name: "bob", session_id: "NEW", endpoint: path.join(sockets, "NEW.sock") });
 	fs.writeFileSync(old.endpoint, "");
-	registry.remove({ ...old, project: "test" });
+	registry.remove(old);
 	assert.equal(readEntry("bob").session_id, "NEW");
 	assert.equal(fs.existsSync(old.endpoint), false);
 });
 
 // ━━ Opting in and out ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-function agentFiles(project = "test") {
-	try { return fs.readdirSync(path.join(comsDir, "projects", project, "agents")); } catch { return []; }
+function agentFiles() {
+	try { return fs.readdirSync(path.join(comsDir, "agents")); } catch { return []; }
 }
 
 test("a session without --coms or --coms-name stays out of coms", async () => {
@@ -559,8 +506,8 @@ test("/coms join brings a running session into coms", async () => {
 	const a = await agent("alice");
 	const d = await agent(null);
 	agents.push(a, d);
-	await d.command('join carol --project test --purpose "Reviews code"');
-	assert.equal(d.notices.at(-1)!.text, "📡 joined coms as carol@test");
+	await d.command('join carol --group test --purpose "Reviews code"');
+	assert.equal(d.notices.at(-1)!.text, "📡 joined coms as carol in test");
 	assert.deepEqual(d.activeComsTools(), ALL_TOOLS);
 	assert.equal(readEntry("carol").purpose, "Reviews code");
 
@@ -602,40 +549,197 @@ test("joining again under a new name replaces the old registration", async () =>
 	await a.tool("coms_send", { target: "robert", message: "are you bob?" });
 });
 
-test("names and projects that aren't safe file names are rejected", async () => {
+test("names and groups that aren't safe file names are rejected", async () => {
 	const d = await agent(null);
 	agents.push(d);
 	await d.command("join ../escape");
 	assert.match(d.notices.at(-1)!.text, /name "\.\.\/escape" may only use/);
-	await d.command("join ok --project a/b");
-	assert.match(d.notices.at(-1)!.text, /project "a\/b" may only use/);
+	await d.command("join ok --group a/b");
+	assert.match(d.notices.at(-1)!.text, /group "a\/b" may only use/);
 	await d.command('join ok extra words');
 	assert.match(d.notices.at(-1)!.text, /quote a purpose/);
 	assert.equal(d.state.identity, null);
 });
 
-// ━━ Projects ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// ━━ Groups ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-test("agents in different projects can't see or message each other", async () => {
+test("agents that share no group can't see or message each other", async () => {
 	const a = await agent("alice");
-	const other = await agent("bob", {}, { "coms-project": "other" });
-	const sameName = await agent("bob");
-	agents.push(a, other, sameName);
-	const otherId = other.state.identity!.session_id;
+	const other = await agent("olga", {}, { "coms-group": "other" });
+	const peer = await agent("bob");
+	agents.push(a, other, peer);
 
 	const list = await a.tool("coms_list", {});
-	assert.deepEqual(list.details.agents.map((x: any) => x.session_id), [sameName.state.identity!.session_id]);
-	// "bob" resolves to the bob in alice's own project, never the other one.
-	await a.tool("coms_send", { target: "bob", message: "hi" });
-	await until(() => sameName.queued.length === 1);
+	assert.deepEqual(list.details.agents.map((x: any) => x.name), ["bob"]);
+	await assert.rejects(a.tool("coms_send", { target: "olga", message: "hi" }), /no live agent named "olga" in your groups \(test\)/);
+	await assert.rejects(a.tool("coms_send", { target: other.state.identity!.session_id, message: "hi" }), /in your groups/);
 	assert.equal(other.queued.length, 0);
-	await assert.rejects(a.tool("coms_send", { target: otherId, message: "hi" }), /no live agent named .* in project test/);
+});
+
+test("names are unique on the machine, across groups", async () => {
+	const a = await agent("bob");
+	const b = await agent("bob", {}, { "coms-group": "other" });
+	const c = await agent("BOB", {}, { "coms-group": "third" });
+	agents.push(a, b, c);
+	assert.deepEqual([a.name, b.name, c.name], ["bob", "bob2", "BOB3"]);
+});
+
+/** biowai has the leads; biowai-build has lead-build and its builders. */
+async function teams() {
+	const lead = await agent("lead-build", {}, { "coms-group": "biowai,biowai-build" });
+	const audio = await agent("lead-audio", {}, { "coms-group": "biowai" });
+	const builder = await agent("builder", {}, { "coms-group": "biowai-build" });
+	agents.push(lead, audio, builder);
+	return { lead, audio, builder };
+}
+
+test("an agent in two groups reaches both, and the groups stay apart", async () => {
+	const { lead, audio, builder } = await teams();
+	assert.deepEqual(lead.state.identity!.groups, ["biowai", "biowai-build"]);
+	const fromLead = await lead.tool("coms_list", {});
+	assert.deepEqual(fromLead.details.agents.map((x: any) => [x.name, x.groups]).sort(), [["builder", ["biowai-build"]], ["lead-audio", ["biowai"]]]);
+	assert.deepEqual((await builder.tool("coms_list", {})).details.agents.map((x: any) => x.name), ["lead-build"]);
+	await assert.rejects(builder.tool("coms_send", { target: "lead-audio", message: "hi" }), /in your groups/);
+
+	const sent = await builder.tool("coms_send", { target: "lead-build", message: "done?" });
+	await until(() => lead.queued.length === 1);
+	await lead.deliver();
+	await lead.tool("coms_reply", { msg_id: sent.details.msg_id, response: "yes" });
+	assert.equal((await builder.tool("coms_await", { msg_id: sent.details.msg_id })).details.response, "yes");
+	assert.equal(audio.queued.length, 0);
+});
+
+test("a broadcast reaches every other member of that group only", async () => {
+	const { lead, audio, builder } = await teams();
+	const result = await lead.tool("coms_broadcast", { group: "biowai-build", message: "freeze main" });
+	assert.deepEqual(result.details.delivered, ["builder"]);
+	assert.match(result.content[0].text, /Broadcast to biowai-build: 1 of 1 member\(s\) got it\./);
+	await until(() => builder.queued.length === 1);
+	const m = builder.queued[0].message;
+	assert.equal(m.customType, "coms-broadcast");
+	assert.match(m.content, /^📢 biowai-build · lead-build: freeze main/);
+	assert.deepEqual(builder.queued[0].options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(audio.queued.length, 0);
+	assert.equal(lead.queued.length, 0);
+
+	// Several groups: say which. One group: it's the default.
+	await assert.rejects(lead.tool("coms_broadcast", { message: "x" }), /several groups \(biowai, biowai-build\)/);
+	const single = await builder.tool("coms_broadcast", { message: "green" });
+	assert.deepEqual([single.details.group, single.details.delivered], ["biowai-build", ["lead-build"]]);
+	await assert.rejects(builder.tool("coms_broadcast", { group: "biowai", message: "x" }), /you are not in biowai; join it/);
+});
+
+test("broadcasts answering broadcasts are not limited", async () => {
+	const { lead, builder } = await teams();
+	let [from, to] = [lead, builder];
+	for (let round = 0; round < 12; round++) {
+		const sent = await from.tool("coms_broadcast", { group: "biowai-build", message: `round ${round}` });
+		assert.deepEqual(sent.details.delivered, [to.name]);
+		await until(() => to.queued.length === 1);
+		await to.deliver();
+		[from, to] = [to, from];
+	}
+});
+
+test("a broadcast names the members it could not reach and drops dead ones", async () => {
+	const { lead } = await teams();
+	writeEntry({ name: "ghost", endpoint: path.join(comsDir, "sockets", "ghost.sock"), groups: ["biowai-build"] });
+	const result = await lead.tool("coms_broadcast", { group: "biowai-build", message: "hello" });
+	assert.deepEqual(result.details.delivered, ["builder"]);
+	assert.deepEqual(result.details.failed, [{ name: "ghost", error: "no longer running" }]);
+	assert.equal(fs.existsSync(registryFile("ghost")), false);
+});
+
+test("joining and leaving groups, which are case-insensitive and exist while anyone is in them", async () => {
+	const { lead, audio, builder } = await teams();
+	assert.match((await audio.tool("coms_group_join", { name: "BioWai-Build" })).content[0].text, /^Joined biowai-build\./);
+	assert.match((await audio.tool("coms_group_join", { name: "biowai-build" })).content[0].text, /^Already in biowai-build\./);
+	assert.deepEqual(readEntry("lead-audio").groups, ["biowai", "biowai-build"]);
+	await audio.tool("coms_send", { target: "builder", message: "hi" });
+	await until(() => builder.queued.length === 1);
+
+	const groups = await audio.tool("coms_groups", {});
+	assert.deepEqual(groups.details.groups, [
+		{ name: "biowai", members: ["lead-audio", "lead-build"], joined: true },
+		{ name: "biowai-build", members: ["builder", "lead-audio", "lead-build"], joined: true },
+	]);
+	await audio.tool("coms_group_leave", { name: "biowai-build" });
+	await assert.rejects(audio.tool("coms_group_leave", { name: "biowai" }), /only group; join another first/);
+	await assert.rejects(audio.tool("coms_group_leave", { name: "nope" }), /you are not in nope/);
+	await assert.rejects(audio.tool("coms_group_join", { name: "a/b" }), /may only use letters/);
+
+	// A new group appears as soon as someone joins it.
+	await lead.tool("coms_group_join", { name: "release" });
+	assert.ok((await builder.tool("coms_groups", {})).details.groups.some((g: any) => g.name === "release" && !g.joined));
+});
+
+test("a receiver that has left the group refuses the broadcast", async () => {
+	const { lead, builder } = await teams();
+	const raw = { type: "broadcast", msg_id: "B1", sender_session: "S", sender_endpoint: "/nowhere", sender_name: "x", sender_cwd: "/tmp", timestamp: "t", group: "biowai", message: "hi" };
+	await assert.rejects(sendEnvelope(readEntry("builder").endpoint, raw), /builder is not in biowai/);
+	assert.equal(builder.queued.length, 0);
+	void lead;
+});
+
+test("groups survive /reload, /resume and pi -c, but not /new or a fork", async () => {
+	const d = await agent(null, {}, {}, { file: "/sessions/g.jsonl" });
+	await d.command("join dave --group biowai,biowai-build");
+	await d.command("group join review");
+	assert.equal(d.notices.at(-1)!.text, "📡 joined review");
+	await d.command("group leave biowai-build");
+	assert.deepEqual(d.state.identity!.groups, ["biowai", "review"]);
+
+	const reloaded = await d.replace("reload");
+	assert.deepEqual(reloaded.state.identity!.groups, ["biowai", "review"]);
+	const fresh = await reloaded.replace("new", "/sessions/g-new.jsonl");
+	assert.equal(fresh.state.identity, null);
+	const resumed = await fresh.replace("resume", "/sessions/g.jsonl");
+	assert.deepEqual(resumed.state.identity!.groups, ["biowai", "review"]);
+	const forked = await resumed.replace("fork", "/sessions/g-fork.jsonl");
+	agents.push(forked);
+	assert.equal(forked.state.identity, null);
+
+	// pi -c with a name flag but no group flag keeps the conversation's groups
+	await forked.shutdown();
+	const continued = await agent("dave", {}, { "coms-group": undefined }, { file: "/sessions/g.jsonl" });
+	agents.push(continued);
+	assert.deepEqual(continued.state.identity!.groups, ["biowai", "review"]);
+});
+
+test("a conversation recorded with a project rejoins with it as its group", async () => {
+	const file = "/sessions/old.jsonl";
+	sessions.set(file, [{ type: "custom", customType: "coms-membership", data: { joined: true, name: "carol", project: "shop", purpose: "", session_id: `id:${file}` } }]);
+	const d = await agent(null, {}, {}, { file });
+	agents.push(d);
+	assert.deepEqual([d.state.identity!.name, d.state.identity!.groups], ["carol", ["shop"]]);
+});
+
+test("--coms-project still works as the old name for --coms-group", async () => {
+	const d = await agent("dave", {}, { "coms-group": undefined, "coms-project": "shop" });
+	agents.push(d);
+	assert.deepEqual(d.state.identity!.groups, ["shop"]);
+});
+
+test("/coms lists groups and completes group subcommands", async () => {
+	const { lead, builder } = await teams();
+	await builder.command("");
+	assert.match(builder.notices.at(-1)!.text, /^📡 builder · groups: biowai-build · \d+ peer\(s\)$/m);
+	await builder.command("groups");
+	assert.match(builder.notices.at(-1)!.text, /○ biowai · lead-audio, lead-build\n● biowai-build · builder, lead-build/);
+	await builder.command("group");
+	assert.match(builder.notices.at(-1)!.text, /usage: \/coms group/);
+
+	assert.deepEqual(builder.complete("gr"), ["groups", "group"]);
+	assert.deepEqual(builder.complete("group "), ["group join", "group leave"]);
+	assert.deepEqual(builder.complete("group join "), ["group join biowai"]);
+	assert.deepEqual(lead.complete("group leave "), ["group leave biowai", "group leave biowai-build"]);
+	assert.equal(builder.complete("group leave biowai-build"), null);
 });
 
 test("/coms completes subcommands but not ones already typed in full", async () => {
 	const d = await agent(null);
 	agents.push(d);
-	assert.deepEqual(d.complete(""), ["join", "leave", "channels", "channel"]);
+	assert.deepEqual(d.complete(""), ["join", "leave", "groups", "group"]);
 	assert.deepEqual(d.complete("le"), ["leave"]);
 	assert.equal(d.complete("leave"), null);
 	assert.equal(d.complete("join planner"), null);
@@ -645,10 +749,10 @@ test("/coms completes subcommands but not ones already typed in full", async () 
 
 test("/reload keeps a session joined, /new starts out, and a later /resume rejoins", async () => {
 	const d = await agent(null, {}, {}, { file: "/sessions/one.jsonl" });
-	await d.command('join carol --project shop --purpose "Reviews code"');
+	await d.command('join carol --group shop --purpose "Reviews code"');
 	const reloaded = await d.replace("reload");
 	const self = reloaded.state.identity!;
-	assert.deepEqual([self.name, self.project, self.purpose], ["carol", "shop", "Reviews code"]);
+	assert.deepEqual([self.name, self.groups, self.purpose], ["carol", ["shop"], "Reviews code"]);
 
 	const fresh = await reloaded.replace("new", "/sessions/two.jsonl");
 	assert.equal(fresh.state.identity, null);
@@ -658,7 +762,7 @@ test("/reload keeps a session joined, /new starts out, and a later /resume rejoi
 	const resumed = await fresh.replace("resume", "/sessions/one.jsonl");
 	agents.push(resumed);
 	assert.equal(resumed.state.identity?.name, "carol");
-	assert.equal(resumed.state.identity?.project, "shop");
+	assert.deepEqual(resumed.state.identity?.groups, ["shop"]);
 });
 
 test("startup flags don't rejoin after /new", async () => {
@@ -678,7 +782,7 @@ test("a fork starts out of coms even though it copies the conversation", async (
 
 test("pi --fork at startup also starts out of coms", async () => {
 	const d = await agent(null, {}, {}, { file: "/sessions/orig.jsonl" });
-	await d.command("join carol --project shop");
+	await d.command("join carol --group shop");
 	await d.shutdown();
 	sessions.set("/sessions/forked.jsonl", [...sessions.get("/sessions/orig.jsonl")!]);
 	const forked = await agent(null, {}, {}, { file: "/sessions/forked.jsonl" });
@@ -696,32 +800,32 @@ test("/coms leave sticks when the conversation is resumed", async () => {
 
 test("pi -c rejoins a conversation that was joined when pi quit", async () => {
 	const d = await agent(null, {}, {}, { file: "/sessions/c.jsonl" });
-	await d.command("join carol --project shop");
+	await d.command("join carol --group shop");
 	await d.shutdown();
 	// pi -c: a fresh process, startup reason, same session file, no coms flags.
 	const continued = await agent(null, {}, {}, { file: "/sessions/c.jsonl" });
 	agents.push(continued);
 	assert.equal(continued.state.identity?.name, "carol");
-	assert.equal(continued.state.identity?.project, "shop");
+	assert.deepEqual(continued.state.identity?.groups, ["shop"]);
 });
 
 test("coms flags given with pi -c win over the conversation's record", async () => {
 	const d = await agent(null, {}, {}, { file: "/sessions/c2.jsonl" });
-	await d.command("join carol --project shop");
+	await d.command("join carol --group shop");
 	await d.shutdown();
 	const continued = await agent("dave", {}, {}, { file: "/sessions/c2.jsonl" });
 	agents.push(continued);
 	assert.equal(continued.state.identity?.name, "dave");
-	assert.equal(continued.state.identity?.project, "test");
+	assert.deepEqual(continued.state.identity?.groups, ["test"]);
 });
 
-test("renaming with /coms join keeps the current project and purpose", async () => {
+test("renaming with /coms join keeps the current groups and purpose", async () => {
 	const d = await agent(null);
 	agents.push(d);
-	await d.command('join carol --project shop --purpose "Reviews code"');
+	await d.command('join carol --group shop --purpose "Reviews code"');
 	await d.command("join caroline");
 	const self = d.state.identity!;
-	assert.deepEqual([self.name, self.project, self.purpose], ["caroline", "shop", "Reviews code"]);
+	assert.deepEqual([self.name, self.groups, self.purpose], ["caroline", ["shop"], "Reviews code"]);
 });
 
 test("a message arriving while a session leaves is refused, not stranded", async () => {
@@ -760,7 +864,7 @@ test("quitting while /coms leave is still finishing doesn't crash", async () => 
 	}
 });
 
-test("rejoining another project mid-ping doesn't carry over the old project's peers", async () => {
+test("rejoining other groups mid-ping doesn't carry over the old groups' peers", async () => {
 	const a = await agent("alice");
 	const b = await agent("bob", { pingTimeoutMs: 300 });
 	agents.push(a, b);
@@ -769,7 +873,7 @@ test("rejoining another project mid-ping doesn't carry over the old project's pe
 		writeEntry({ name: "hung", endpoint: hung.endpoint });
 		const status = b.command(""); // pings alice and the hung peer
 		await new Promise((r) => setTimeout(r, 50));
-		await b.command("join bob --project other");
+		await b.command("join bob --group other");
 		await status;
 		assert.deepEqual(b.state.poolRows().map((r: any) => r.name), []);
 	} finally {
@@ -819,7 +923,7 @@ function sendRaw(endpoint: string, fields: Record<string, unknown>) {
 		sock.once("error", reject);
 		sock.once("connect", () => {
 			sock.write(JSON.stringify({
-				msg_id: `raw-${Math.random().toString(36).slice(2)}`, sender_session: "raw", hops: 0,
+				msg_id: `raw-${Math.random().toString(36).slice(2)}`, sender_session: "raw",
 				timestamp: new Date().toISOString(), prompt: "hello", sender_cwd: "/tmp", ...fields,
 			}) + "\n");
 			sock.once("data", () => { sock.end(); resolve(); });
@@ -851,16 +955,16 @@ test("a peer that joins while pings are in flight isn't reported as gone", async
 test("/coms join without a name keeps the current name", async () => {
 	const d = await agent(null);
 	agents.push(d);
-	await d.command("join carol --project shop");
+	await d.command("join carol --group shop");
 	await d.command('join --purpose "Reviews code"');
 	const self = d.state.identity!;
-	assert.deepEqual([self.name, self.project, self.purpose], ["carol", "shop", "Reviews code"]);
+	assert.deepEqual([self.name, self.groups, self.purpose], ["carol", ["shop"], "Reviews code"]);
 });
 
 test("membership survives /tree moving the branch away from the join", async () => {
 	let branch: any[] = [];
 	const d = await agent(null, {}, {}, { file: "/sessions/tree.jsonl", branch: () => branch });
-	await d.command("join carol --project shop");
+	await d.command("join carol --group shop");
 	branch = []; // /tree back to before the join
 	const reloaded = await d.replace("reload");
 	agents.push(reloaded);
@@ -871,7 +975,7 @@ test("a clash is resolved with a suffix, but the name asked for is what's record
 	const c = await agent("carol");
 	const d = await agent(null, {}, {}, { file: "/sessions/d.jsonl" });
 	agents.push(c);
-	await d.command("join carol --project test");
+	await d.command("join carol --group test");
 	assert.equal(d.state.identity!.name, "carol2");
 	await c.shutdown();
 	const resumed = await d.replace("resume");
@@ -883,7 +987,7 @@ test("suffixed names stay within 32 characters", () => {
 	const registry = createRegistry(comsDir);
 	const long = "a".repeat(32);
 	writeEntry({ name: long });
-	const name = registry.uniqueName("test", long);
+	const name = registry.uniqueName(long);
 	assert.equal(name, "a".repeat(31) + "2");
 });
 
@@ -945,212 +1049,6 @@ test("/coms leave that finishes after /new doesn't throw on the replaced session
 	}
 });
 
-// ━━ Channels ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-function channelFile(name: string, project = "test") {
-	return path.join(comsDir, "projects", project, "channels", `${name}.json`);
-}
-
-/** alice, bob and carol, all joined; alice created #build and bob joined it. */
-async function trio(opts = {}) {
-	const a = await agent("alice", opts);
-	const b = await agent("bob", opts);
-	const c = await agent("carol", opts);
-	agents.push(a, b, c);
-	await a.tool("coms_channel_create", { name: "build", purpose: "CI status" });
-	await b.tool("coms_channel_join", { name: "build" });
-	return { a, b, c };
-}
-
-test("channels can be created, joined, listed and left", async () => {
-	const { a, b, c } = await trio();
-	assert.deepEqual(JSON.parse(fs.readFileSync(channelFile("build"), "utf-8")), {
-		...JSON.parse(fs.readFileSync(channelFile("build"), "utf-8")), name: "build", purpose: "CI status", created_by: "alice",
-	});
-	assert.deepEqual(readEntry("alice").channels, ["build"]);
-	assert.deepEqual(readEntry("bob").channels, ["build"]);
-
-	const listed = await c.tool("coms_channels", {});
-	assert.deepEqual(listed.details.channels.map((x: any) => [x.name, x.created_by, x.members, x.joined]), [["build", "alice", ["alice", "bob"], false]]);
-	assert.match(listed.content[0].text, /○ #build — CI status \(created by alice\) · members: alice, bob/);
-	assert.match((await a.tool("coms_channels", {})).content[0].text, /● #build/);
-
-	await b.tool("coms_channel_leave", { name: "build" });
-	assert.deepEqual(readEntry("bob").channels, []);
-	assert.deepEqual((await c.tool("coms_channels", {})).details.channels[0].members, ["alice"]);
-	await assert.rejects(b.tool("coms_channel_leave", { name: "build" }), /not in #build/);
-	await assert.rejects(b.tool("coms_channel_join", { name: "nope" }), /no channel #nope/);
-	await assert.rejects(b.tool("coms_channel_create", { name: "bad/name" }), /may only use letters/);
-});
-
-test("creating a channel that exists fails and points at coms_channel_join", async () => {
-	const { b } = await trio();
-	await assert.rejects(b.tool("coms_channel_create", { name: "build" }), /#build already exists.*coms_channel_join/);
-});
-
-test("a post reaches every other member, but not the sender or non-members", async () => {
-	const { a, b, c } = await trio();
-	const d = await agent("dave");
-	agents.push(d);
-	await d.tool("coms_channel_join", { name: "build" });
-
-	const result = await a.tool("coms_post", { channel: "build", message: "tests are green" });
-	assert.deepEqual(result.details.delivered.sort(), ["bob", "dave"]);
-	assert.deepEqual(result.details.failed, []);
-	assert.match(result.content[0].text, /2 of 2 member\(s\) got it/);
-	for (const peer of [b, d]) {
-		assert.equal(peer.queued.length, 1);
-		const { message, options } = peer.queued[0];
-		assert.equal(message.customType, "coms-post");
-		assert.match(message.content, /^📢 #build · alice: tests are green/);
-		assert.match(message.content, /No reply is required.*coms_post.*coms_send/s);
-		assert.deepEqual(options, { deliverAs: "followUp", triggerTurn: true });
-	}
-	assert.equal(a.queued.length, 0);
-	assert.equal(c.queued.length, 0);
-	// Posts are not requests: nothing to answer, no reminder.
-	await b.deliver();
-	assert.equal(b.state.inbound.size, 0);
-	assert.equal(await b.settle(), undefined);
-});
-
-test("one agent in two channels gets the posts of both, and DMs still work", async () => {
-	const { a, b, c } = await trio();
-	await c.tool("coms_channel_create", { name: "review" });
-	await b.tool("coms_channel_join", { name: "review" });
-	assert.deepEqual(b.state.identity!.channels, ["build", "review"]);
-
-	await a.tool("coms_post", { channel: "build", message: "from build" });
-	await c.tool("coms_post", { channel: "review", message: "from review" });
-	assert.deepEqual(b.queued.map((q) => q.message.content.split(":")[0]), ["📢 #build · alice", "📢 #review · carol"]);
-
-	const { details } = await a.tool("coms_send", { target: "bob", message: "private question" });
-	await until(() => b.queued.length === 3);
-	await b.tool("coms_reply", { msg_id: details.msg_id, response: "private answer" });
-	assert.equal((await a.tool("coms_await", { msg_id: details.msg_id })).content[0].text, "private answer");
-});
-
-test("posting to a channel you are not in fails", async () => {
-	const { c } = await trio();
-	await assert.rejects(c.tool("coms_post", { channel: "build", message: "hi" }), /not in #build.*coms_channel_join/);
-});
-
-test("a receiver that has left the channel refuses the post", async () => {
-	const { b } = await trio();
-	const raw = {
-		type: "post", msg_id: "P1", sender_session: "raw", sender_endpoint: "/nowhere", sender_name: "mallory",
-		sender_cwd: "/tmp", hops: 0, timestamp: new Date().toISOString(), channel: "review", message: "hi",
-	};
-	await assert.rejects(sendEnvelope(readEntry("bob").endpoint, raw), /bob is not in #review/);
-	await assert.rejects(sendEnvelope(readEntry("bob").endpoint, { ...raw, channel: "build", hops: 8 }), /hop limit reached/);
-	assert.equal(b.queued.length, 0);
-});
-
-test("the hop limit stops agents answering each other's posts forever", async () => {
-	const { a, b } = await trio({ maxHops: 8, maxPostHops: 4 });
-	let [from, to] = [a, b];
-	let onBehalfOf: string | undefined;
-	let hops = -1;
-	for (let round = 0; ; round++) {
-		assert.ok(round < 10, "hop limit never reached");
-		let posted;
-		try {
-			posted = await from.tool("coms_post", { channel: "build", message: `round ${round}`, on_behalf_of: onBehalfOf });
-		} catch (err: any) {
-			assert.match(err.message, /hop limit reached/);
-			break;
-		}
-		hops = posted.details.hops;
-		assert.equal(to.queued.length, 1);
-		onBehalfOf = to.queued[0].message.details.msg_id;
-		await to.deliver();
-		[from, to] = [to, from];
-	}
-	assert.equal(hops, 3);
-	// Without on_behalf_of the posts delivered in this run still count.
-	await assert.rejects(a.tool("coms_post", { channel: "build", message: "again" }), /hop limit reached/);
-	await a.settled();
-	assert.equal((await a.tool("coms_post", { channel: "build", message: "new topic" })).details.hops, 0);
-});
-
-test("a post names the members it could not reach and drops dead ones", async () => {
-	const { a } = await trio();
-	writeEntry({ name: "ghost", endpoint: path.join(comsDir, "sockets", "ghost.sock"), channels: ["build"] });
-	const result = await a.tool("coms_post", { channel: "build", message: "hello" });
-	assert.deepEqual(result.details.delivered, ["bob"]);
-	assert.deepEqual(result.details.failed, [{ name: "ghost", error: "no longer running" }]);
-	assert.match(result.content[0].text, /1 of 2 member\(s\) got it\. Not reached: ghost \(no longer running\)/);
-	assert.equal(fs.existsSync(registryFile("ghost")), false);
-});
-
-test("channels survive /reload and /resume but not /new or a fork", async () => {
-	const d = await agent(null, {}, {}, { file: "/sessions/ch.jsonl" });
-	await d.command("join dave --project test");
-	await d.command('channel create build --purpose "CI status"');
-	await d.command("channel create review");
-	assert.equal(d.notices.at(-1)!.text, "📡 created and joined #review");
-	await d.command("channel leave review");
-	await d.command("channel join review");
-	assert.deepEqual(d.state.identity!.channels, ["build", "review"]);
-
-	const reloaded = await d.replace("reload");
-	assert.deepEqual(reloaded.state.identity!.channels, ["build", "review"]);
-	assert.deepEqual(readEntry("dave").channels, ["build", "review"]);
-
-	const fresh = await reloaded.replace("new", "/sessions/ch-new.jsonl");
-	await fresh.command("join dave --project test");
-	assert.deepEqual(fresh.state.identity!.channels, []);
-
-	const resumed = await fresh.replace("resume", "/sessions/ch.jsonl");
-	assert.deepEqual(resumed.state.identity!.channels, ["build", "review"]);
-
-	const forked = await resumed.replace("fork", "/sessions/ch-fork.jsonl");
-	agents.push(forked);
-	assert.equal(forked.state.identity, null);
-	await forked.command("join dave --project test");
-	assert.deepEqual(forked.state.identity!.channels, []);
-});
-
-test("a rename keeps channels, and leaving coms leaves them all", async () => {
-	const { b, c } = await trio();
-	await b.command("join robert");
-	assert.deepEqual(readEntry("robert").channels, ["build"]);
-	await b.command("leave");
-	const listed = await c.tool("coms_channels", {});
-	assert.deepEqual(listed.details.channels[0].members, ["alice"]);
-	await b.command("join bob");
-	assert.deepEqual(b.state.identity!.channels, []);
-	// The channel file stays; an empty channel is listed as empty.
-	await c.tool("coms_channel_join", { name: "build" });
-	await c.tool("coms_channel_leave", { name: "build" });
-	assert.ok(fs.existsSync(channelFile("build")));
-});
-
-test("moving to another project drops channels, which never cross projects", async () => {
-	const { b } = await trio();
-	await b.command("join --project other");
-	assert.deepEqual(b.state.identity!.channels, []);
-	await assert.rejects(b.tool("coms_channel_join", { name: "build" }), /no channel #build in project other/);
-});
-
-test("/coms lists channels and completes channel subcommands", async () => {
-	const { a, b } = await trio();
-	await a.tool("coms_channel_create", { name: "review" });
-	await b.command("");
-	assert.match(b.notices.at(-1)!.text, /^📡 bob@test · \d+ peer\(s\) · channels: #build$/m);
-	await b.command("channels");
-	assert.match(b.notices.at(-1)!.text, /● #build — CI status.*\n○ #review/);
-	await b.command("channel");
-	assert.match(b.notices.at(-1)!.text, /usage: \/coms channel/);
-
-	assert.deepEqual(b.complete("ch"), ["channels", "channel"]);
-	assert.deepEqual(b.complete("channel "), ["channel create", "channel join", "channel leave"]);
-	assert.deepEqual(b.complete("channel j"), ["channel join"]);
-	assert.deepEqual(b.complete("channel join "), ["channel join review"]);
-	assert.deepEqual(b.complete("channel leave "), ["channel leave build"]);
-	assert.equal(b.complete("channel leave build"), null);
-});
-
 // ━━ Other extensions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 test("pi-mini-coms:identity answers synchronously with who this session is", async () => {
@@ -1159,7 +1057,7 @@ test("pi-mini-coms:identity answers synchronously with who this session is", asy
 	agents.push(a, d);
 	let info: any = "unanswered";
 	a.events.emit("pi-mini-coms:identity", { reply: (i: any) => { info = i; } });
-	assert.deepEqual(info, { name: "alice", project: "test", session_id: a.state.identity!.session_id });
+	assert.deepEqual(info, { name: "alice", groups: ["test"], session_id: a.state.identity!.session_id });
 	d.events.emit("pi-mini-coms:identity", { reply: (i: any) => { info = i; } });
 	assert.equal(info, null);
 
@@ -1173,10 +1071,10 @@ test("pi-mini-coms:identity answers synchronously with who this session is", asy
 test("pi-mini-coms:join joins as /coms join would", async () => {
 	const d = await agent(null, {}, {}, { file: "/sessions/ev.jsonl" });
 	agents.push(d);
-	const err = await new Promise((done) => d.events.emit("pi-mini-coms:join", { name: "worker", project: "shop", purpose: "Runs tasks", done }));
+	const err = await new Promise((done) => d.events.emit("pi-mini-coms:join", { name: "worker", groups: ["shop", "Shop", "build"], purpose: "Runs tasks", done }));
 	assert.equal(err, null);
 	const self = d.state.identity!;
-	assert.deepEqual([self.name, self.project, self.purpose], ["worker", "shop", "Runs tasks"]);
+	assert.deepEqual([self.name, self.groups, self.purpose], ["worker", ["shop", "build"], "Runs tasks"]);
 	assert.ok(d.entries.some((e) => e.customType === "coms-membership" && e.data.joined && e.data.name === "worker"));
 
 	const bad = await new Promise((done) => d.events.emit("pi-mini-coms:join", { name: "../x", done }));
@@ -1197,14 +1095,14 @@ async function openConnection(endpoint: string) {
 	});
 }
 
-test("a reply or post arriving after shutdown doesn't throw out of a callback", async () => {
+test("a reply or broadcast arriving after shutdown doesn't throw out of a callback", async () => {
 	const uncaught: unknown[] = [];
 	const onError = (e: unknown) => uncaught.push(e);
 	process.on("uncaughtException", onError);
 	process.on("unhandledRejection", onError);
 	let hung: Awaited<ReturnType<typeof fakePeer>> | undefined;
 	try {
-		const { a, b } = await trio({ pingIntervalMs: 20, pingTimeoutMs: 150 });
+		const { a, b } = await pair({ pingIntervalMs: 20, pingTimeoutMs: 150 });
 		hung = await fakePeer("hung", () => {});
 		writeEntry({ name: "hung", endpoint: hung.endpoint });
 		const sent = await a.tool("coms_send", { target: "bob", message: "hello" });
@@ -1217,10 +1115,10 @@ test("a reply or post arriving after shutdown doesn't throw out of a callback", 
 
 		await a.shutdown(); // from here a's pi and ctx throw on any use
 
-		const base = { sender_session: "S-bob", sender_endpoint: readEntry("bob").endpoint, sender_name: "bob", sender_cwd: "/tmp", hops: 0, timestamp: new Date().toISOString() };
+		const base = { sender_session: "S-bob", sender_endpoint: readEntry("bob").endpoint, sender_name: "bob", sender_cwd: "/tmp", timestamp: new Date().toISOString() };
 		const answers = await Promise.all([
 			sendLater[0]({ ...base, type: "response", msg_id: sent.details.msg_id, response: "late" }),
-			sendLater[1]({ ...base, type: "post", msg_id: "P-late", channel: "build", message: "late post" }),
+			sendLater[1]({ ...base, type: "broadcast", msg_id: "B-late", group: "test", message: "late broadcast" }),
 			sendLater[2]({ ...base, type: "prompt", msg_id: "M-late", prompt: "late question" }),
 			sendLater[3]({ ...base, type: "ping", msg_id: "ping-late" }),
 		]);
@@ -1229,9 +1127,9 @@ test("a reply or post arriving after shutdown doesn't throw out of a callback", 
 		assert.match(answers[2]?.error, /receiver has left coms/);
 		assert.equal(answers[3]?.type, "pong");
 
-		// A peer answering or posting to the dead session fails on its own side.
+		// A peer answering or broadcasting to the dead session fails on its own side.
 		await assert.rejects(b.tool("coms_reply", { msg_id: sent.details.msg_id, response: "late" }), /no longer reachable/);
-		assert.deepEqual((await b.tool("coms_post", { channel: "build", message: "anyone?" })).details.delivered, []);
+		assert.deepEqual((await b.tool("coms_broadcast", { message: "anyone?" })).details.delivered, []);
 		await new Promise((r) => setTimeout(r, 250)); // let the in-flight ping time out
 		assert.deepEqual(uncaught, []);
 	} finally {
@@ -1239,47 +1137,6 @@ test("a reply or post arriving after shutdown doesn't throw out of a callback", 
 		process.off("uncaughtException", onError);
 		process.off("unhandledRejection", onError);
 	}
-});
-
-test("posts have their own low hop limit, since each one reaches every member", async () => {
-	const { a, b } = await trio();
-	let onBehalfOf: string | undefined;
-	let [from, to] = [a, b];
-	const counts: number[] = [];
-	for (let round = 0; round < 10; round++) {
-		try {
-			counts.push((await from.tool("coms_post", { channel: "build", message: `round ${round}`, on_behalf_of: onBehalfOf })).details.hops);
-		} catch (err: any) {
-			assert.match(err.message, /post hop limit reached \(3 >= 3\)/);
-			break;
-		}
-		onBehalfOf = to.queued[0].message.details.msg_id;
-		await to.deliver();
-		[from, to] = [to, from];
-	}
-	assert.deepEqual(counts, [0, 1, 2], "the default stops a chain of posts after three");
-});
-
-test("a send or post made after replying continues the answered message's hop count", async () => {
-	const { a, b } = await trio();
-	const sent = await a.tool("coms_send", { target: "bob", message: "status?" });
-	await until(() => b.queued.length === 1);
-	await b.deliver();
-	await b.tool("coms_reply", { msg_id: sent.details.msg_id, response: "green" });
-	const posted = await b.tool("coms_post", { channel: "build", message: "green", on_behalf_of: sent.details.msg_id });
-	assert.equal(posted.details.hops, sent.details.hops + 1);
-	const followUp = await b.tool("coms_send", { target: "alice", message: "anything else?" });
-	assert.equal(followUp.details.hops, sent.details.hops + 1, "without on_behalf_of the answered message still counts in this run");
-});
-
-test("channel names are case-insensitive, so Build and build are one channel", async () => {
-	const { a, b } = await trio();
-	await assert.rejects(b.tool("coms_channel_create", { name: "Build" }), /#build already exists/);
-	assert.match((await b.tool("coms_channel_join", { name: "#BUILD" })).content[0].text, /^Already in #build\./);
-	const posted = await a.tool("coms_post", { channel: "Build", message: "hi" });
-	assert.deepEqual(posted.details.delivered, ["bob"]);
-	await b.tool("coms_channel_leave", { name: "BUILD" });
-	assert.deepEqual(b.state.identity.channels, []);
 });
 
 test("a cancelled join reports why to an extension that asked for it", async () => {
@@ -1294,15 +1151,3 @@ test("a cancelled join reports why to an extension that asked for it", async () 
 	assert.equal(a.state.identity.name, "second");
 });
 
-test("pi -c with coms flags keeps the conversation's channels in the same project", async () => {
-	const file = "/tmp/session-flags-channels.jsonl";
-	const a = await agent("alice", {}, {}, { file });
-	const b = await agent("bob");
-	agents.push(b);
-	await a.tool("coms_channel_create", { name: "build" });
-	await a.shutdown();
-	const resumed = await agent(null, {}, { "coms-name": "planner" }, { file, start: { reason: "startup" } });
-	agents.push(resumed);
-	assert.equal(resumed.state.identity.name, "planner");
-	assert.deepEqual(resumed.state.identity.channels, ["build"]);
-});

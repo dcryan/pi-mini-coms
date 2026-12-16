@@ -105,7 +105,7 @@ export function toolRenderers(tui: TuiDeps) {
 	return {
 		coms_list: {
 			renderCall: (args: any, theme: any) =>
-				new Text(title(theme, "coms_list") + theme.fg("dim", args.project ? ` ${args.project}` : ""), 0, 0),
+				new Text(title(theme, "coms_list"), 0, 0),
 			renderResult: (result: any, options: any, theme: any) => {
 				const agents: any[] = result.details?.agents ?? [];
 				const header = theme.fg("accent", `📡 ${agents.length} peer(s)`);
@@ -138,33 +138,32 @@ export function toolRenderers(tui: TuiDeps) {
 			renderResult: (result: any, _options: any, theme: any) =>
 				errorOr(result, theme, () => theme.fg("success", "✓ reply received")),
 		},
-		coms_channels: {
-			renderCall: (_args: any, theme: any) => new Text(title(theme, "coms_channels"), 0, 0),
+		coms_groups: {
+			renderCall: (_args: any, theme: any) => new Text(title(theme, "coms_groups"), 0, 0),
 			renderResult: (result: any, options: any, theme: any) => {
-				const channels: any[] = result.details?.channels ?? [];
-				const header = theme.fg("accent", `📡 ${channels.length} channel(s)`);
-				if (!options.expanded || channels.length === 0) return new Text(header, 0, 0);
-				const rows = channels.map((c) =>
-					`${c.joined ? theme.fg("success", "●") : theme.fg("dim", "○")} ${theme.fg("accent", `#${c.name}`)} `
-						+ theme.fg("dim", c.members.length > 0 ? c.members.join(", ") : "empty")
+				const groups: any[] = result.details?.groups ?? [];
+				const header = theme.fg("accent", `📡 ${groups.length} group(s)`);
+				if (!options.expanded || groups.length === 0) return new Text(header, 0, 0);
+				const rows = groups.map((g) =>
+					`${g.joined ? theme.fg("success", "●") : theme.fg("dim", "○")} ${theme.fg("accent", g.name)} ` + theme.fg("dim", g.members.join(", "))
 				);
 				return new Text([header, ...rows].join("\n"), 0, 0);
 			},
 		},
-		// Shared by coms_channel_create, coms_channel_join and coms_channel_leave.
-		coms_channel: {
+		// Shared by coms_group_join and coms_group_leave.
+		coms_group: {
 			renderResult: (result: any, _options: any, theme: any) =>
 				errorOr(result, theme, () => theme.fg("success", "✓ ") + theme.fg("muted", result.content?.[0]?.text ?? "")),
 		},
-		coms_post: {
+		coms_broadcast: {
 			renderCall: (args: any, theme: any) =>
-				new Text(title(theme, "coms_post ") + theme.fg("accent", `#${String(args.channel ?? "?").replace(/^#/, "")}`)
+				new Text(title(theme, "coms_broadcast ") + theme.fg("accent", String(args.group ?? "your group"))
 					+ theme.fg("dim", " — ") + theme.fg("muted", preview(args.message)), 0, 0),
 			renderResult: (result: any, _options: any, theme: any) =>
 				errorOr(result, theme, () => {
 					const d = result.details;
 					const failed = d.failed.length > 0 ? theme.fg("warning", `  ${d.failed.length} not reached`) : "";
-					return theme.fg("success", "📢 ") + theme.fg("accent", `#${d.channel}`) + theme.fg("dim", `  ${d.delivered.length} got it`) + failed;
+					return theme.fg("success", "📢 ") + theme.fg("accent", d.group) + theme.fg("dim", `  ${d.delivered.length} got it`) + failed;
 				}),
 		},
 	};

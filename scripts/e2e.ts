@@ -25,11 +25,11 @@ class Agent {
 	constructor(name: string, join = true) {
 		this.name = name;
 		this.proc = spawn("pi", [
-			"--mode", "rpc", "--no-session", "-e", repo,
+			"--mode", "rpc", "--no-session", "--no-extensions", "-e", repo,
 			// Keep the user's own MCP servers, skills and AGENTS.md out of the test.
 			"--no-mcp", "--no-skills", "--no-context-files",
 			"--provider", provider, "--model", model,
-			...(join ? ["--coms-name", name, "--coms-project", "e2e"] : []),
+			...(join ? ["--coms-name", name, "--coms-group", "e2e"] : []),
 		], { cwd: workDir, env: { ...process.env, PI_COMS_DIR: comsDir }, stdio: ["pipe", "pipe", "pipe"] });
 		this.proc.stdout!.on("data", (chunk: Buffer) => {
 			this.buf = Buffer.concat([this.buf, chunk]);
@@ -112,7 +112,7 @@ function check(name: string, ok: boolean, detail = "") {
 const alice = new Agent("alice");
 const bob = new Agent("bob");
 const carol = new Agent("carol", false);
-const registryFile = (name: string) => path.join(comsDir, "projects", "e2e", "agents", `${name}.json`);
+const registryFile = (name: string) => path.join(comsDir, "agents", `${name}.json`);
 
 async function started(a: Agent) {
 	const id = `state-${a.name}`;
@@ -201,7 +201,7 @@ try {
 	{
 		const a0 = alice.mark();
 		const c0 = carol.mark();
-		carol.prompt('/coms join carol --project e2e --purpose "Answers trivia"');
+		carol.prompt('/coms join carol --group e2e --purpose "Answers trivia"');
 		await carol.waitFor(() => fs.existsSync(registryFile("carol")), "carol to join", 30_000);
 		const entry = JSON.parse(fs.readFileSync(registryFile("carol"), "utf-8"));
 		check("4. /coms join registered carol", entry.purpose === "Answers trivia", entry.purpose);
@@ -220,7 +220,7 @@ try {
 	{
 		const a0 = alice.mark();
 		const b0 = bob.mark();
-		const { endpoint } = JSON.parse(fs.readFileSync(path.join(comsDir, "projects", "e2e", "agents", "bob.json"), "utf-8"));
+		const { endpoint } = JSON.parse(fs.readFileSync(path.join(comsDir, "agents", "bob.json"), "utf-8"));
 		alice.prompt(
 			"Use coms_send to ask bob: 'Run `sleep 120` with bash, then reply done.' "
 			+ "Do NOT call coms_await. End your turn right after sending.",
@@ -233,7 +233,7 @@ try {
 		check("5. alice told bob is gone", notice.message.details?.error === "bob is no longer running",
 			`${((notice.receivedAt - crashedAt) / 1000).toFixed(1)}s after the crash`);
 		check("5. bob's registry entry and socket removed",
-			!fs.existsSync(path.join(comsDir, "projects", "e2e", "agents", "bob.json")) && !fs.existsSync(endpoint));
+			!fs.existsSync(path.join(comsDir, "agents", "bob.json")) && !fs.existsSync(endpoint));
 	}
 
 	const errors = [...alice.errors(), ...bob.errors(), ...carol.errors()];
@@ -251,7 +251,7 @@ try {
 	bob.stop();
 	carol.stop();
 	await new Promise((r) => setTimeout(r, 1000));
-	const leftover = fs.readdirSync(path.join(comsDir, "projects", "e2e", "agents")).filter((f) => f.endsWith(".json"));
+	const leftover = (fs.existsSync(path.join(comsDir, "agents")) ? fs.readdirSync(path.join(comsDir, "agents")) : []).filter((f) => f.endsWith(".json"));
 	check("registry cleaned up on exit", leftover.length === 0, leftover.join(","));
 	fs.rmSync(workDir, { recursive: true, force: true });
 	if (results.every((r) => r.ok)) fs.rmSync(comsDir, { recursive: true, force: true });

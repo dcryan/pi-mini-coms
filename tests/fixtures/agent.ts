@@ -4,7 +4,7 @@ import { installComs } from "../../src/coms.ts";
 
 const [comsDir, name] = process.argv.slice(2);
 const handlers = new Map<string, Function>();
-const flags: Record<string, unknown> = { "coms-name": name, "coms-project": "test" };
+const flags: Record<string, unknown> = { "coms-name": name, "coms-group": "test" };
 const pi = {
 	on: (event: string, fn: Function) => handlers.set(event, fn),
 	registerTool() {},
